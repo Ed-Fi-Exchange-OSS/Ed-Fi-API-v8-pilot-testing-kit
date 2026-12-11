@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+# Licensed to the Ed-Fi Alliance under one or more agreements.
+# The Ed-Fi Alliance licenses this file to you under the Apache License, Version 2.0.
+# See the LICENSE and NOTICES files in the project root for more information.
+
+# The SQL Server database engine. compose.yml includes this file when DATABASE_ENGINE is mssql. SQL
+# Server publishes a host port (loopback only, for host database tools). The connection string CS uses
+# for this engine is in compose.db-mssql.env.
+#
+# The image is built on this machine from sqlserver/Dockerfile and must never be published; see the
+# licensing note there. pull_policy: build means Compose builds it and never tries to pull it.
+#
+# No SQL Server variable is required here (no :?). An existing .env may lack them, and stop, reset,
+# and config must still parse when such a .env selects SQL Server. Start checks them instead, and
+# asks for the SQL Server license on every start; ACCEPT_EULA is never set to Y in a file.
+
+# YAML anchors don't cross include: files, so each file defines its own copy.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-50m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+
+services:
+  db:
+    image: edfi-pilot-sqlserver:local
+    build:
+      context: ./sqlserver
+      args:
+        # Empty fails the build at FROM.
+        MSSQL_BASE_IMAGE: ${MSSQL_BASE_IMAGE:-}
+    pull_policy: build
+    # Docker's init runs as PID 1: it forwards `docker stop`'s SIGTERM to sqlservr, which shuts down
+    # cleanly, and reaps the entrypoint's finished initialization job.
+    init: true
+    environment:
+      # No default. Start sets MSSQL_ACCEPT_EULA=Y for its own run only when the participant accepts
+      # the license; it is never stored in .env.
+      ACCEPT_EULA: ${MSSQL_ACCEPT_EULA:-}
+      # Developer edition: free, licensed for development and test only. The base image maps
+      # EnterpriseDeveloper to this same value.
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+      # Ed-Fi API v8 and CS share one database, created by sqlserver/entrypoint.sh.
+      MSSQL_DB_NAME: ${MSSQL_DB_NAME:-edfi_datamanagementservice}
+      MSSQL_MEMORY_LIMIT_MB: ${MSSQL_MEMORY_LIMIT_MB:-4096}
+    volumes:
+      - mssql-data:/var/opt/mssql
+    ports:
+      - "127.0.0.1:${MSSQL_PORT:-1435}:1433"
+    # Healthy only once sqlserver/entrypoint.sh has finished: the database is ONLINE with
+    # READ_COMMITTED_SNAPSHOT and ALLOW_SNAPSHOT_ISOLATION on. The password goes through
+    # SQLCMDPASSWORD, never sqlcmd's arguments.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          SQLCMDPASSWORD="$$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -b
+          -h -1 -W -l 5 -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases
+          WHERE name = N'$$MSSQL_DB_NAME' AND state_desc = N'ONLINE'
+          AND is_read_committed_snapshot_on = 1 AND snapshot_isolation_state = 1;" | grep -qx 1
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
+    logging: *logging
+
+# Declared here, with the service that mounts it. A shared declaration wouldn't help: Compose drops
+# volumes that no selected service mounts before `down -v` runs, whichever file declares them.
+volumes:
+  mssql-data:
