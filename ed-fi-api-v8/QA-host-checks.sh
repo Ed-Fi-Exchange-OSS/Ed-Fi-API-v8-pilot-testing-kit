@@ -20,6 +20,18 @@ export MSYS_NO_PATHCONV=1
 KIT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../ed-fi-api-v8" && pwd)"
 cd "$KIT_DIR" || exit 2
 
+# These checks query PostgreSQL directly (psql in the db container) and edit PostgreSQL settings, so
+# stop before any of them can change state when Compose resolves SQL Server (DMS-1740 decision 9:
+# the engine comes from Compose's model, not from reading .env here).
+# shellcheck source=./scripts/lib.sh
+. "$KIT_DIR/scripts/lib.sh"
+kit_compose_model
+if [ "$KIT_MODEL_ENGINE" != postgresql ]; then
+    echo "QA-host-checks.sh supports the PostgreSQL engine only; DATABASE_ENGINE resolves to" \
+        "$KIT_MODEL_ENGINE. Nothing was run." >&2
+    exit 2
+fi
+
 ENV_BACKUP=.env.host-checks.bak
 RUN_ID=$(date +%s)
 PASSES=()

@@ -22,13 +22,32 @@
 #                                     <file>; returns Compose's own exit status
 #   kit_env_get <NAME> [default]     read a value from .env (or the default if unset/absent)
 #   kit_env_has <NAME>               true if NAME= appears in .env
-#   kit_env_set <NAME> <VALUE>       replace or append NAME=VALUE in .env
+#   kit_env_set <NAME> <VALUE>       replace or append NAME=VALUE in .env, only where that is
+#                                     unambiguous (kit_env_check_settable), else kit_die
+#   kit_env_check_settable <NAME>    kit_die, changing nothing, unless kit_env_set could write NAME
 #   kit_generate_secret <len> [full|safe]
 #                                     a local secret of exactly <len> characters with at least one
 #                                     lowercase, one uppercase, one digit, and one special character.
 #                                     "safe" (default "full") drops ';' from the special-character
 #                                     pool -- see the comment on _KIT_SPECIAL_SAFE below.
-#   kit_check_db_volume              kit_die, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
+#   kit_compose_model [NAME=value...]
+#                                     read Compose's resolved model (with the given per-call values)
+#                                     into KIT_MODEL_PROJECT, KIT_MODEL_ENGINE, KIT_MODEL_TEMPLATE,
+#                                     KIT_MODEL_DB_PORT, KIT_MODEL_MSSQL_BASE_IMAGE_SET and
+#                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET; kit_die on an invalid field
+#   kit_check_exported_options <engine-option> <template-option>
+#                                     kit_die on an exported empty DATABASE_ENGINE, or an option whose
+#                                     variable is exported with a different value
+#   kit_check_engine_volumes <project> <engine> [start-hint]
+#                                     kit_die if <project> holds the other engine's database volume
+#   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE or MSSQL_SA_PASSWORD
+#                                     is empty
+#   kit_accept_sql_server_license <option-given:true|false>
+#                                     show the license link and ask; kit_die unless accepted
+#   kit_remove_engine_volumes <project>
+#                                     remove any db-data, mssql-data or pgadmin-data volume of
+#                                     <project> left after `down -v`
+#   kit_check_db_volume <project>    kit_die, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
 #                                     before 18 or the db-data volume still holds a pre-18 cluster
 #   kit_ensure_env                   create .env from .env.example with generated secrets if it
 #                                     doesn't exist; otherwise warn
@@ -38,9 +57,11 @@
 #                                     Refuses (kit_die) to generate new secrets if .env is missing
 #                                     but this kit's Docker volumes still exist.
 #   kit_check_public_origin          kit_die unless PUBLIC_ORIGIN's port matches HTTPS_PORT
-#   kit_check_ports                  kit_die if HTTPS_PORT, HTTP_PORT, or POSTGRES_PORT already accepts
-#                                     connections (unless the kit's own nginx/db is running); names
-#                                     the .env variables to change
+#   kit_check_ports <project> <engine> <db-port>
+#                                     kit_die if HTTPS_PORT, HTTP_PORT, or the database port
+#                                     (POSTGRES_PORT or MSSQL_PORT) already accepts connections
+#                                     (unless the kit's own nginx/db is running); names the .env
+#                                     variables to change
 #   kit_ensure_certs                 generate ssl/server.{crt,key} if either is missing
 #   kit_ensure_dirs                  create .runtime/ and ${LOG_DIR:-./logs}/nginx
 #   kit_compose_failures [up-output-file]
@@ -53,10 +74,13 @@
 #                                     the full startup-failure report: Compose's own error lines,
 #                                     each failing service with its recent logs, and the inspect
 #                                     commands
-#   kit_print_urls                   the kit's participant-facing URLs, from .env
-#   kit_current_template             the template marker row from the database, falling back to
-#                                     .env's DATABASE_TEMPLATE if the query fails or returns nothing
-#   kit_stack_running [service]      true if <service> (default "dms") is running
+#   kit_print_urls <engine>          the kit's participant-facing URLs, from .env (pgAdmin only on
+#                                     PostgreSQL)
+#   kit_current_template <project> <engine> <fallback>
+#                                     the template marker row from the database, falling back to
+#                                     <fallback> if the query fails or returns nothing valid
+#   kit_stack_running [service] [project]
+#                                     true if <service> (default "dms") is running
 
 # Git Bash on Windows otherwise rewrites container paths such as /init/... into Windows paths. Harmless when not on Git Bash.
 export MSYS_NO_PATHCONV=1
@@ -144,18 +168,72 @@ kit_env_get() {
     grep -E "^${_keg_name}=" "$_keg_file" | tail -n1 | cut -d'=' -f2-
 }
 
-# kit_env_set <NAME> <VALUE> -- replaces an existing NAME= line in place (preserving every other
-# line untouched, including any '=' inside other values) or appends NAME=VALUE if absent. Requires
-# .env to already exist.
+# _kit_env_problem <NAME> -- why kit_env_set can't write NAME into .env, or nothing if it can. The
+# rule (identical in lib.ps1) refuses rather than interprets, because re-implementing Compose's
+# dotenv parser is what this kit avoids (see kit_compose_model):
+#   - any assignment line whose value opens a " or ' without closing it on that line: the file has a
+#     multiline value, and a NAME= line inside it is not an assignment, so nothing can be rewritten
+#     safely;
+#   - lines matching ^\s*(export\s+)?NAME\s*[=:]: zero means append; exactly one that starts NAME=
+#     means rewrite it; anything else (an export line, a "NAME: value" line, or two lines, where
+#     Compose takes the later one) is refused.
+# The .env that .env.example produces always passes.
+_kit_env_problem() {
+    local name="$1" file count first
+    file=$(_kit_env_file)
+    [ -f "$file" ] || {
+        printf '%s does not exist' "$file"
+        return 0
+    }
+    if awk '
+        /^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.]*[[:space:]]*[=:]/ {
+            v = $0
+            sub(/^[^=:]*[=:][[:space:]]*/, "", v)
+            q = substr(v, 1, 1)
+            if (q == "\"") {
+                rest = substr(v, 2); gsub(/\\./, "", rest)
+                if (index(rest, "\"") == 0) found = 1
+            } else if (q == "\047") {
+                if (index(substr(v, 2), "\047") == 0) found = 1
+            }
+        }
+        END { exit found ? 0 : 1 }
+    ' "$file"; then
+        printf '.env has a multiline quoted value, so the line to change cannot be told apart safely'
+        return 0
+    fi
+    count=$(grep -cE "^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*[=:]" "$file" || true)
+    [ "$count" -eq 0 ] && return 0
+    first=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*[=:]" "$file" | head -n1)
+    if [ "$count" -eq 1 ] && [[ "$first" == "${name}="* ]]; then
+        return 0
+    fi
+    printf '.env sets %s on %s line(s) not of the plain form %s=value' "$name" "$count" "$name"
+}
+
+# kit_env_check_settable <NAME> -- see the public API comment above.
+kit_env_check_settable() {
+    local problem
+    problem=$(_kit_env_problem "$1")
+    [ -z "$problem" ] && return 0
+    kit_die "Cannot set $1 in $(_kit_env_file) automatically: $problem." \
+        "Edit .env by hand so it has a single plain '$1=...' line, then run start again." \
+        "Nothing was changed."
+}
+
+# kit_env_set <NAME> <VALUE> -- rewrites the single NAME= line in place (preserving every other line
+# untouched, including any '=' inside other values) or appends NAME=VALUE if absent; refuses
+# (kit_die, before writing) wherever _kit_env_problem finds the line to change ambiguous.
 kit_env_set() {
     _kes_name="$1"
     _kes_value="$2"
     _kes_file=$(_kit_env_file)
-    [ -f "$_kes_file" ] || kit_die "$_kes_file does not exist"
+    kit_env_check_settable "$_kes_name"
     _kes_tmp=$(mktemp "${TMPDIR:-/tmp}/kit-env.XXXXXX")
     if grep -qE "^${_kes_name}=" "$_kes_file"; then
-        awk -v k="$_kes_name" -v v="$_kes_value" -F= '
-            $1 == k { print k "=" v; next }
+        K="$_kes_name" V="$_kes_value" awk '
+            BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
+            index($0, k "=") == 1 { print k "=" v; next }
             { print }
         ' "$_kes_file" >"$_kes_tmp"
     else
@@ -284,16 +362,209 @@ kit_generate_secret() {
 }
 
 # ----------------------------------------------------------------------------------------------
+# Compose's resolved model (DMS-1740 decision 9)
+# ----------------------------------------------------------------------------------------------
+
+# The project, the database engine and the database port decide what reset deletes, which engine's
+# checks run, and which port is probed. They are read from Compose's own resolved model, never from
+# .env directly: Compose's dotenv syntax (export, quotes, NAME: value, multiline quoted values,
+# interpolation, and exported variables winning) is wider than any re-implementation here.
+
+KIT_SQL_SERVER_LICENSE_URL='https://go.microsoft.com/fwlink/?linkid=857698'
+
+# _kit_model_field <yaml> <service|-> <indent> <key> -- the value of <key> at exactly <indent>
+# spaces inside <service>'s block of `docker compose config` YAML ("-" for the top level), with one
+# pair of surrounding quotes removed. Anchored on the indentation, so a line inside a multiline
+# value (indented deeper) never matches.
+_kit_model_field() {
+    printf '%s\n' "$1" | awk -v svc="$2" -v pfx="$(printf '%*s' "$3" '')$4: " '
+        BEGIN { insvc = (svc == "-") }
+        svc != "-" && /^  [^ ]/ { insvc = ($0 == "  " svc ":") }
+        svc != "-" && /^[^ ]/ { insvc = 0 }
+        insvc && index($0, pfx) == 1 {
+            v = substr($0, length(pfx) + 1)
+            if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+            print v
+            exit
+        }
+    '
+}
+
+# kit_compose_model [NAME=value | -NAME ...] -- reads Compose's resolved model, from KIT_DIR, in
+# this process's environment plus the given per-call values (which outrank .env, even inside .env
+# interpolation; -NAME removes NAME for this read only), and sets:
+#   KIT_MODEL_PROJECT                the top-level name (the Compose project)
+#   KIT_MODEL_ENGINE                 AppSettings__Datastore of the config service
+#   KIT_MODEL_TEMPLATE               DATABASE_TEMPLATE of the init-template service
+#   KIT_MODEL_DB_PORT                the db service's published host port
+#   KIT_MODEL_MSSQL_BASE_IMAGE_SET   true/false: db's MSSQL_BASE_IMAGE build arg is non-empty
+#   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
+# With no .env yet, it reads .env.example instead (--env-file is honored only when ./.env is
+# missing). Every field is validated on every read; anything else is fatal, naming the setting.
+# The model holds secrets: it stays in a local variable, never logged or written to a file.
+# shellcheck disable=SC2120  # per-call values are optional; most callers pass none
+kit_compose_model() {
+    local model err rc errfile db_port_var
+    local -a env_args=()
+    [ -f "$(_kit_env_file)" ] || env_args=(--env-file .env.example)
+    errfile=$(mktemp "${TMPDIR:-/tmp}/kit-model.XXXXXX")
+    rc=0
+    model=$(
+        cd "$KIT_DIR" || exit 1
+        for _kcm_arg in "$@"; do
+            case "$_kcm_arg" in
+                -*) unset "${_kcm_arg#-}" ;;
+                *)
+                    # shellcheck disable=SC2163  # exports the NAME=value argument, by design
+                    export "$_kcm_arg"
+                    ;;
+            esac
+        done
+        docker compose ${env_args[@]+"${env_args[@]}"} config 2>"$errfile"
+    ) || rc=$?
+    err=$(cat "$errfile")
+    rm -f "$errfile"
+    if [ "$rc" -ne 0 ] || [ -z "$model" ]; then
+        if printf '%s' "$err" | grep -q 'compose\.db-'; then
+            printf 'ERROR: DATABASE_ENGINE must be postgresql or mssql (lowercase). Compose said:\n' >&2
+        else
+            printf 'ERROR: Compose could not read the kit configuration (.env). Compose said:\n' >&2
+        fi
+        printf '%s\n' "$err" | sed 's/^/  /' >&2
+        exit 1
+    fi
+
+    KIT_MODEL_PROJECT=$(_kit_model_field "$model" - 0 name)
+    KIT_MODEL_ENGINE=$(_kit_model_field "$model" config 6 AppSettings__Datastore)
+    KIT_MODEL_TEMPLATE=$(_kit_model_field "$model" init-template 6 DATABASE_TEMPLATE)
+    KIT_MODEL_DB_PORT=$(_kit_model_field "$model" db 8 published)
+    KIT_MODEL_MSSQL_BASE_IMAGE_SET=false
+    [ -n "$(_kit_model_field "$model" db 8 MSSQL_BASE_IMAGE)" ] && KIT_MODEL_MSSQL_BASE_IMAGE_SET=true
+    KIT_MODEL_MSSQL_SA_PASSWORD_SET=false
+    [ -n "$(_kit_model_field "$model" db 6 MSSQL_SA_PASSWORD)" ] && KIT_MODEL_MSSQL_SA_PASSWORD_SET=true
+    model=""
+
+    [[ "$KIT_MODEL_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
+        kit_die "Compose resolved the project name '$KIT_MODEL_PROJECT', which is not valid." \
+            "Check KIT_PROJECT_NAME (and COMPOSE_PROJECT_NAME, if set) in .env and the environment."
+    case "$KIT_MODEL_ENGINE" in
+        postgresql | mssql) ;;
+        *) kit_die "DATABASE_ENGINE must be postgresql or mssql (lowercase); Compose resolved" \
+            "'$KIT_MODEL_ENGINE'. Fix it in .env (or the environment) and run again." ;;
+    esac
+    case "$KIT_MODEL_TEMPLATE" in
+        minimal | populated) ;;
+        *) kit_die "DATABASE_TEMPLATE must be minimal or populated; Compose resolved" \
+            "'$KIT_MODEL_TEMPLATE'. Fix it in .env (or the environment) and run again." ;;
+    esac
+    db_port_var=POSTGRES_PORT
+    [ "$KIT_MODEL_ENGINE" = mssql ] && db_port_var=MSSQL_PORT
+    [[ "$KIT_MODEL_DB_PORT" =~ ^[0-9]+$ ]] ||
+        kit_die "$db_port_var must be a port number; Compose resolved '$KIT_MODEL_DB_PORT'."
+}
+
+# kit_check_exported_options <engine-option> <template-option> -- checks against the process
+# environment, which is exact. An exported but empty DATABASE_ENGINE would make Compose fall back to
+# postgresql silently. An option whose variable is also exported with a different value (empty
+# included) would reach `up` while every later wrapper and raw `docker compose` used the export.
+kit_check_exported_options() {
+    local engine_opt="$1" template_opt="$2"
+    if [ "${DATABASE_ENGINE+set}" = set ] && [ -z "$DATABASE_ENGINE" ]; then
+        kit_die "DATABASE_ENGINE is exported but empty in this shell. Unset it" \
+            "(unset DATABASE_ENGINE) or give it a value (postgresql or mssql)."
+    fi
+    if [ -n "$engine_opt" ] && [ "${DATABASE_ENGINE+set}" = set ] &&
+        [ "$DATABASE_ENGINE" != "$engine_opt" ]; then
+        kit_die "--database-engine $engine_opt conflicts with DATABASE_ENGINE=$DATABASE_ENGINE" \
+            "exported in this shell, which later commands would use. Unset it or make them match."
+    fi
+    if [ -n "$template_opt" ] && [ "${DATABASE_TEMPLATE+set}" = set ] &&
+        [ "$DATABASE_TEMPLATE" != "$template_opt" ]; then
+        kit_die "--template $template_opt conflicts with DATABASE_TEMPLATE='$DATABASE_TEMPLATE'" \
+            "exported in this shell, which later commands would use. Unset it or make them match."
+    fi
+}
+
+# _kit_project_volume <project> <volume> -- the name of <project>'s <volume> volume if it exists,
+# matched by both Compose labels (the name alone could belong to another project).
+_kit_project_volume() {
+    docker volume ls -q \
+        --filter "label=com.docker.compose.project=$1" \
+        --filter "label=com.docker.compose.volume=$2" 2>/dev/null | head -n1
+}
+
+# kit_check_engine_volumes <project> <engine> [start-hint] -- DMS-1740 decision 10: a database
+# initialized with one engine can't be reused by the other, so stop (changing nothing) if <project>
+# already holds the other engine's database volume. A restart on the matching volume proceeds.
+kit_check_engine_volumes() {
+    local project="$1" engine="$2" hint="${3:-./start.sh}" other other_label found
+    if [ "$engine" = mssql ]; then
+        other=db-data
+        other_label=PostgreSQL
+    else
+        other=mssql-data
+        other_label="SQL Server"
+    fi
+    found=$(_kit_project_volume "$project" "$other")
+    [ -n "$found" ] || return 0
+    kit_die "DATABASE_ENGINE selects $engine, but project '$project' already holds a $other_label" \
+        "database (volume $found). Switching engines needs a reset, which DELETES that data: run" \
+        "./reset.sh, then $hint. Nothing was changed."
+}
+
+# kit_check_mssql_required -- after kit_compose_model on a SQL Server model: Compose no longer
+# requires these (so stop and reset still parse an older .env), so start does.
+kit_check_mssql_required() {
+    [ "$KIT_MODEL_MSSQL_BASE_IMAGE_SET" = true ] ||
+        kit_die "MSSQL_BASE_IMAGE is empty. Copy it from .env.example into .env (it pins the SQL" \
+            "Server base image the kit builds its database image from). Nothing was started."
+    [ "$KIT_MODEL_MSSQL_SA_PASSWORD_SET" = true ] ||
+        kit_die "MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from three of" \
+            "uppercase, lowercase, digits and symbols). Nothing was started."
+}
+
+# kit_accept_sql_server_license <option-given:true|false> -- DMS-1740 decision 11: every SQL Server
+# start asks; the answer is never stored, and any MSSQL_ACCEPT_EULA already set is ignored. Returns
+# only if the license was accepted (the option counts as acceptance); otherwise kit_die.
+kit_accept_sql_server_license() {
+    local answer
+    kit_log "SQL Server is Microsoft software. This kit runs SQL Server Developer edition, licensed for"
+    kit_log "development and test only. License terms: $KIT_SQL_SERVER_LICENSE_URL"
+    if [ "$1" = true ]; then
+        kit_log "License accepted with --accept-sql-server-eula."
+        return 0
+    fi
+    [ -t 0 ] || kit_die "No terminal to ask whether you accept the SQL Server license terms. Read" \
+        "them at $KIT_SQL_SERVER_LICENSE_URL and re-run with --accept-sql-server-eula to accept."
+    printf 'Do you accept the SQL Server license terms? [y/N] '
+    read -r answer || answer=""
+    case "$answer" in
+        y | Y | yes | YES | Yes) return 0 ;;
+    esac
+    kit_die "The SQL Server license terms were not accepted. Nothing was started."
+}
+
+# kit_remove_engine_volumes <project> -- DMS-1740 decision 7: `down -v` removes only volumes a
+# selected service mounts, so after it remove whatever is left of either engine's database volume
+# and pgAdmin's, matched by both labels.
+kit_remove_engine_volumes() {
+    local project="$1" vol found
+    for vol in db-data mssql-data pgadmin-data; do
+        found=$(_kit_project_volume "$project" "$vol")
+        [ -n "$found" ] || continue
+        docker volume rm "$found" >/dev/null || kit_die "could not remove volume $found"
+        kit_log "Removed volume $found"
+    done
+}
+
+# ----------------------------------------------------------------------------------------------
 # start.sh building blocks (reusable by any future wrapper)
 # ----------------------------------------------------------------------------------------------
 
-# _kit_existing_volumes -- names of this kit's Docker volumes, one per line, found by the Compose
-# project label (the same set `docker compose down -v`, which reset.sh runs, would delete). The
-# project name is KIT_PROJECT_NAME from the environment, else compose.yml's default; with .env
-# missing there is nowhere else to read it from.
+# _kit_existing_volumes <project> -- names of <project>'s Docker volumes, one per line, found by the
+# Compose project label (the same set reset.sh deletes).
 _kit_existing_volumes() {
-    docker volume ls -q --filter "label=com.docker.compose.project=${KIT_PROJECT_NAME:-edfi-pilot}" \
-        2>/dev/null
+    docker volume ls -q --filter "label=com.docker.compose.project=$1" 2>/dev/null
 }
 
 # kit_check_db_volume -- PostgreSQL 18 images keep the cluster in /var/lib/postgresql/<major>/docker
@@ -303,7 +574,7 @@ _kit_existing_volumes() {
 # empty cluster, and a pre-18 image on the new mount would not persist its data in db-data. So stop
 # here, before `up` can recreate the db container. Nothing is changed or deleted.
 kit_check_db_volume() {
-    local image major project volume pg_version
+    local project="$1" image major volume pg_version
     image=$(kit_env_get POSTGRES_IMAGE "")
     [ -n "$image" ] || return 0 # Compose reports the missing variable itself
     major=$(printf '%s' "$image" | sed -nE 's/^([^ ]*\/)?postgres:([0-9]+).*/\2/p')
@@ -313,9 +584,8 @@ kit_check_db_volume() {
             "like a beta1 .env, which also pins a beta1 DMS_IMAGE. Delete .env and run ./reset.sh --force, then" \
             "see 'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed."
     fi
-    project=$(kit_env_get KIT_PROJECT_NAME "edfi-pilot")
-    volume="${project}_db-data"
-    docker volume inspect "$volume" >/dev/null 2>&1 || return 0
+    volume=$(_kit_project_volume "$project" db-data)
+    [ -n "$volume" ] || return 0
     pg_version=$(docker run --rm --entrypoint sh -v "$volume:/pgdata:ro" "$image" \
         -c 'cat /pgdata/PG_VERSION 2>/dev/null; exit 0' 2>/dev/null) ||
         kit_die "Could not inspect the Docker volume $volume with $image to check its PostgreSQL" \
@@ -345,15 +615,18 @@ _kit_secret_keys() {
 # kit_ensure_env -- see the public API comment above.
 kit_ensure_env() {
     local env_file example_file line key missing default_line volumes secret_keys
-    local pg_pw svc_secret ro_secret admin_secret db_key id_key pgadmin_pw
+    local pg_pw svc_secret ro_secret admin_secret db_key id_key pgadmin_pw mssql_pw
     env_file=$(_kit_env_file)
     example_file="$KIT_DIR/.env.example"
     [ -f "$example_file" ] || kit_die ".env.example not found in $KIT_DIR"
 
     if [ ! -f "$env_file" ]; then
         # New secrets would not match an existing database or the CS state encrypted with the old
-        # keys, so refuse rather than generate them. Nothing is deleted here.
-        volumes=$(_kit_existing_volumes | tr '\n' ' ')
+        # keys, so refuse rather than generate them. Nothing is deleted here. With .env missing,
+        # kit_compose_model reads .env.example under this shell's environment, so Compose applies its
+        # own precedence and normalization (an exported KIT_PROJECT_NAME=PilotA is project pilota).
+        kit_compose_model
+        volumes=$(_kit_existing_volumes "$KIT_MODEL_PROJECT" | tr '\n' ' ')
         if [ -n "$volumes" ]; then
             kit_die ".env is missing, but this kit's Docker volumes already exist: ${volumes% }." \
                 "Freshly generated secrets would not match the existing database and encrypted CS" \
@@ -377,6 +650,8 @@ kit_ensure_env() {
         id_key=$(openssl rand -base64 32 | tr -d '\n')
         [ -n "$id_key" ] || kit_die "could not generate CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY"
         pgadmin_pw=$(kit_generate_secret 32 safe) || kit_die "could not generate PGADMIN_DEFAULT_PASSWORD"
+        # The safe pool already meets SQL Server's sa password rule (three of four character classes).
+        mssql_pw=$(kit_generate_secret 32 safe) || kit_die "could not generate MSSQL_SA_PASSWORD"
 
         # Owner-only from the start: .env holds secrets, and cp would keep the template's mode.
         (umask 077 && cp "$example_file" "$env_file") || kit_die "could not create $env_file"
@@ -389,11 +664,12 @@ kit_ensure_env() {
         kit_env_set CONFIGURATION_SERVICE_DATABASE_ENCRYPTION_KEY "$db_key"
         kit_env_set CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY "$id_key"
         kit_env_set PGADMIN_DEFAULT_PASSWORD "$pgadmin_pw"
+        kit_env_set MSSQL_SA_PASSWORD "$mssql_pw"
 
         kit_log "Generated local secrets for POSTGRES_PASSWORD, CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET,"
         kit_log "CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET, CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET,"
         kit_log "CONFIGURATION_SERVICE_DATABASE_ENCRYPTION_KEY,"
-        kit_log "CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY, and PGADMIN_DEFAULT_PASSWORD."
+        kit_log "CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY, PGADMIN_DEFAULT_PASSWORD, and MSSQL_SA_PASSWORD."
         kit_log "Values are never printed; see $env_file if you need one of them."
         return 0
     fi
@@ -469,20 +745,25 @@ _kit_port_in_use() {
 # A port the kit's own running service holds is skipped, so re-running start against a running stack
 # still exits 0. Only listeners reachable at BIND_ADDRESS are seen (a listener bound to some other
 # interface only is not detected; Compose then reports it).
+#
+# The database port is the one Compose resolved for db (kit_compose_model), so an exported or
+# interpolated value is the one probed; its variable is POSTGRES_PORT or MSSQL_PORT by engine.
 kit_check_ports() {
-    local bind probe_host conflicts="" entry var rest port service
+    local project="$1" engine="$2" db_port="$3" bind probe_host conflicts="" entry var rest port service
+    local db_var=POSTGRES_PORT
+    [ "$engine" = mssql ] && db_var=MSSQL_PORT
     bind=$(kit_env_get BIND_ADDRESS "127.0.0.1")
     probe_host="$bind"
     case "$bind" in 0.0.0.0 | "" | "::") probe_host="127.0.0.1" ;; esac
     for entry in \
         "HTTPS_PORT:$(kit_env_get HTTPS_PORT "443"):nginx" \
         "HTTP_PORT:$(kit_env_get HTTP_PORT "80"):nginx" \
-        "POSTGRES_PORT:$(kit_env_get POSTGRES_PORT "5435"):db"; do
+        "$db_var:$db_port:db"; do
         var="${entry%%:*}"
         rest="${entry#*:}"
         port="${rest%%:*}"
         service="${rest#*:}"
-        kit_stack_running "$service" && continue
+        kit_stack_running "$service" "$project" && continue
         if _kit_port_in_use "$probe_host" "$port"; then
             conflicts="$conflicts $var=$port"
         fi
@@ -770,7 +1051,7 @@ kit_show_up_failure() {
 # ----------------------------------------------------------------------------------------------
 
 kit_print_urls() {
-    local origin dms_base cs_base
+    local engine="$1" origin dms_base cs_base
     origin=$(kit_env_get PUBLIC_ORIGIN "https://localhost")
     dms_base=$(kit_env_get DMS_PATH_BASE "api")
     cs_base=$(kit_env_get CONFIGURATION_SERVICE_PATH_BASE "config")
@@ -778,26 +1059,47 @@ kit_print_urls() {
     kit_log "  Token endpoint:   $origin/$dms_base/oauth/token"
     kit_log "  CS config:       $origin/$cs_base"
     kit_log "  Swagger UI:       $origin/swagger"
-    kit_log "  PGAdmin:          $origin/pgadmin"
+    [ "$engine" = postgresql ] && kit_log "  PGAdmin:          $origin/pgadmin"
+    return 0
 }
 
-# kit_current_template -- the most recent kit.initialization.template row, read live from the
-# database so a stale .env DATABASE_TEMPLATE can't misreport what's actually loaded; falls back to
-# .env if the query fails (for example, the database isn't reachable) or returns no row yet.
+# kit_current_template <project> <engine> <fallback> -- the most recent kit.initialization.template
+# row, read live from the database so a stale DATABASE_TEMPLATE can't misreport what's actually
+# loaded; <fallback> (the model's template) if the query fails, returns no row yet, or returns
+# anything but minimal/populated. The query's exit status is checked, not just its output: a failed
+# `exec` can print its error on stdout. On SQL Server sqlcmd reads the password from the db
+# container's own environment.
 kit_current_template() {
-    local db val
-    db=$(kit_env_get POSTGRES_DB_NAME "edfi_datamanagementservice")
-    val=$(kit_compose exec -T db psql -U postgres -d "$db" -tAc \
-        "SELECT template FROM kit.initialization ORDER BY completed_at DESC LIMIT 1" 2>/dev/null |
-        tr -d '\r\n ')
-    [ -n "$val" ] || val=$(kit_env_get DATABASE_TEMPLATE "minimal")
+    local project="$1" engine="$2" fallback="$3" val
+    if [ "$engine" = mssql ]; then
+        # shellcheck disable=SC2016  # expanded by the shell inside the db container
+        val=$(kit_compose -p "$project" exec -T db sh -c \
+            'SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa \
+             -d "$MSSQL_DB_NAME" -b -h -1 -W -Q "SET NOCOUNT ON;
+             IF OBJECT_ID(N'"'"'kit.initialization'"'"', N'"'"'U'"'"') IS NOT NULL
+             SELECT TOP 1 template FROM kit.initialization ORDER BY completed_at DESC"' \
+            2>/dev/null) || val=""
+    else
+        val=$(kit_compose -p "$project" exec -T db sh -c \
+            'psql -U postgres -d "$POSTGRES_DB" -X -tAc "SELECT template FROM kit.initialization
+             ORDER BY completed_at DESC LIMIT 1"' 2>/dev/null) || val=""
+    fi
+    val=$(printf '%s' "$val" | tr -d '\r\n ')
+    case "$val" in
+        minimal | populated) ;;
+        *) val="$fallback" ;;
+    esac
     printf '%s' "$val"
 }
 
 # kit_stack_running [service] -- true (exit 0) if <service> (default "dms") is currently running.
 # Used to fail fast with "run start first" instead of letting `docker compose run` bring up
 # dependencies on its own (bootstrap.sh, and later new-credential.sh / smoke-test.sh).
+# An optional <project> pins the Compose project (start.sh passes the one it checked).
 kit_stack_running() {
     local service="${1:-dms}"
-    kit_compose ps --status running --services 2>/dev/null | grep -qx "$service"
+    local -a project_args=()
+    [ -n "${2:-}" ] && project_args=(-p "$2")
+    kit_compose ${project_args[@]+"${project_args[@]}"} ps --status running --services 2>/dev/null |
+        grep -qx "$service"
 }

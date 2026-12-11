@@ -8,10 +8,12 @@
 #
 # Every service that uses the tools image merges x-tools-image, which carries both image: and build:.
 # `tools` is profile-gated, and a plain `up` doesn't build profile-gated services, so without the
-# shared build: section init-identity would try to pull edfi-pilot-tools:local, which isn't published.
+# shared build: section init-identity would try to pull edfi-pilot-tools:local-*, which isn't published.
 
 x-tools-image: &tools-image
-  image: edfi-pilot-tools:local
+  # One tag per engine: the SQL Server variant adds sqlcmd, so the two must not overwrite each other
+  # on a daemon that runs both.
+  image: edfi-pilot-tools:local-${DATABASE_ENGINE:-postgresql}
   build:
     context: ./tools
     args:

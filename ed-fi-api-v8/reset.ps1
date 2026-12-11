@@ -11,12 +11,17 @@
 
 .DESCRIPTION
     The kit's explicit, clearly labelled destructive reset (FR-LIFE-6). Removes every persisted
-    volume (the database, the ApiSchema volume, the Data Standard download cache, and pgAdmin's
-    data) and every file under .runtime/ except .runtime/.gitkeep -- the bootstrap credentials and
-    any provisioned integration credentials become invalid. Keeps .env and the TLS certificate
-    (ssl/server.crt, ssl/server.key): only data, not configuration, is destroyed.
+    volume of the kit's Compose project -- the database of either engine (PostgreSQL's and SQL
+    Server's), the ApiSchema volume, the Data Standard download cache, and pgAdmin's data -- and
+    every file under .runtime/ except .runtime/.gitkeep: the bootstrap credentials and any
+    provisioned integration credentials become invalid. Keeps .env and the TLS certificate
+    (ssl/server.crt, ssl/server.key): only data, not configuration, is destroyed. This is also the
+    way to switch DATABASE_ENGINE.
 
-    Runs: docker compose down -v --remove-orphans
+    The project is the one Compose resolves from .env and session variables (KIT_PROJECT_NAME,
+    COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
+    docker volume rm for any database or pgAdmin volume of that project still left (the other
+    engine's).
 
     Without -Force, this prompts for confirmation and shows exactly what will be removed. Answering
     anything other than "yes" -- or running without -Force with no terminal attached to ask --
@@ -60,15 +65,19 @@ Assert-KitComposeAvailable
 # to upgrade from beta1) before `down`.
 Initialize-KitEnvFile
 
+# The project, resolved once from Compose's model (DMS-1740 decision 9) and used for the
+# confirmation, `down` and the volume removal alike, so the name shown is the project deleted.
+$project = (Get-KitComposeModel).Project
+
 if (-not $Force) {
     $isInteractive = [Environment]::UserInteractive -and -not ([Console]::IsInputRedirected)
     if (-not $isInteractive) {
         Stop-KitWithError 'no terminal attached to confirm. Re-run with -Force to reset non-interactively.'
     }
-    $project = Get-KitEnvValue -Name 'KIT_PROJECT_NAME' -Default 'edfi-pilot'
-    Write-KitLog "This permanently deletes, for project '$project':"
-    Write-KitLog ('  - the PostgreSQL database volume: all Ed-Fi API v8 and CS data, including anything ' +
-        'bootstrapped or written since the last reset')
+    Write-KitLog "This permanently deletes, for Compose project '$project':"
+    Write-KitLog ("  - the database volume of either engine (PostgreSQL's db-data, SQL Server's " +
+        'mssql-data): all Ed-Fi API v8 and CS data, including anything bootstrapped or written since ' +
+        'the last reset')
     Write-KitLog '  - the ApiSchema volume'
     Write-KitLog '  - the Data Standard download cache'
     Write-KitLog "  - pgAdmin's data volume"
@@ -78,7 +87,8 @@ if (-not $Force) {
     Write-KitLog ''
     Write-KitLog '.env and the TLS certificate (ssl/server.crt, ssl/server.key) are kept.'
     Write-KitLog ''
-    Write-KitLog 'Runs: docker compose down -v --remove-orphans'
+    Write-KitLog ("Runs: docker compose -p $project down -v --remove-orphans, then docker volume rm " +
+        'for any database or pgAdmin volume of that project still left.')
     $confirm = Read-Host 'Type "yes" to continue'
     if ($confirm -ne 'yes') {
         Write-KitLog 'Not confirmed. Nothing was changed.'
@@ -86,10 +96,12 @@ if (-not $Force) {
     }
 }
 
-Invoke-KitCompose down -v --remove-orphans
+Invoke-KitCompose -p $project down -v --remove-orphans
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
+# `down -v` removes only volumes a selected service mounts, so the other engine's are removed here.
+Remove-KitEngineVolume -Project $project
 
 $runtimeDir = Join-Path $KitDir '.runtime'
 if (Test-Path -LiteralPath $runtimeDir) {

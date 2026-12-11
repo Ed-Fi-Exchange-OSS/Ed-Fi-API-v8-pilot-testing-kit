@@ -165,8 +165,15 @@ if [ ! -f "$SCRIPT_DIR/.env" ]; then
     exit 1
 fi
 
-if ! docker image inspect edfi-pilot-tools:local >/dev/null 2>&1; then
-    echo "The tools image (edfi-pilot-tools:local) has not been built yet: run start first." >&2
+# The tools image tag depends on DATABASE_ENGINE, so take the one Compose resolves for the tools
+# service. The resolved configuration holds secrets: it is only piped through sed, never kept.
+TOOLS_IMAGE=$(docker compose --profile tools config tools 2>/dev/null | sed -n 's/^    image: //p' | head -n1)
+if [ -z "$TOOLS_IMAGE" ]; then
+    echo "Could not resolve the kit configuration (docker compose config failed); check .env." >&2
+    exit 1
+fi
+if ! docker image inspect "$TOOLS_IMAGE" >/dev/null 2>&1; then
+    echo "The tools image ($TOOLS_IMAGE) has not been built yet: run start first." >&2
     exit 1
 fi
 

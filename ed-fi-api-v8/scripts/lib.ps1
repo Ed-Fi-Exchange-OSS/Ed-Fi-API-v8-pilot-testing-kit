@@ -27,14 +27,30 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           $LASTEXITCODE), and also returns the output lines
     Get-KitEnvValue -Name X [-Default Y] read a value from .env (or the default if unset/absent)
     Test-KitEnvHasKey -Name X            true if X= appears in .env
-    Set-KitEnvValue -Name X -Value Y     replace or append X=Y in .env
+    Set-KitEnvValue -Name X -Value Y     replace or append X=Y in .env, only where that is
+                                          unambiguous (Assert-KitEnvSettable), else fatal
+    Assert-KitEnvSettable -Name X        fatal, changing nothing, unless Set-KitEnvValue could write X
     New-KitSecret -Length N [-Pool full|safe]
                                           a local secret of exactly N characters with at least one
                                           lowercase, one uppercase, one digit, and one special
                                           character. "safe" (default "full") drops ';' from the
                                           special-character pool -- see the comment below.
     New-KitBase64Key [-Bytes N]          base64 of N (default 32) cryptographically random bytes
-    Assert-KitDatabaseVolume             error, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
+    Get-KitComposeModel [-Values H]      read Compose's resolved model (with the per-call values in
+                                          hashtable H) into an object with Project, Engine, Template,
+                                          DbPort, MssqlBaseImageSet and MssqlSaPasswordSet; fatal on
+                                          an invalid field
+    Assert-KitSessionOption -Engine E -Template T
+                                          fatal on an exported empty DATABASE_ENGINE, or an option
+                                          whose variable is exported with a different value
+    Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
+                                          fatal if P holds the other engine's database volume
+    Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE or MSSQL_SA_PASSWORD is empty
+    Confirm-KitSqlServerLicense [-Accepted]
+                                          show the license link and ask; fatal unless accepted
+    Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
+                                          left after `down -v`
+    Assert-KitDatabaseVolume -Project P  error, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
                                           before 18 or the db-data volume still holds a pre-18 cluster
     Initialize-KitEnvFile                create .env from .env.example with generated secrets if it
                                           doesn't exist; otherwise
@@ -44,9 +60,11 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           Refuses (error) to generate new secrets if .env is missing
                                           but this kit's Docker volumes still exist.
     Assert-KitPublicOrigin               error unless PUBLIC_ORIGIN's port matches HTTPS_PORT
-    Assert-KitPortsFree                  error if HTTPS_PORT, HTTP_PORT, or POSTGRES_PORT already
-                                          accepts connections (unless the kit's own nginx/db is
-                                          running); names the .env variables to change
+    Assert-KitPortsFree -Project P -Engine E -DbPort N
+                                          error if HTTPS_PORT, HTTP_PORT, or the database port
+                                          (POSTGRES_PORT or MSSQL_PORT) already accepts connections
+                                          (unless the kit's own nginx/db is running); names the .env
+                                          variables to change
     Initialize-KitCertificates           generate ssl/server.{crt,key} if either is missing
     Initialize-KitDirectories            create .runtime/ and ${LOG_DIR:-./logs}/nginx
     Get-KitComposeFailures [-UpOutput L] one object (Service, Reason) per failing service: those
@@ -59,11 +77,13 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Show-KitUpFailure -UpOutput L        the full startup-failure report: Compose's own error
                                           lines, each failing service with its recent logs, and the
                                           inspect commands
-    Show-KitUrls                         the kit's participant-facing URLs, from .env
-    Get-KitActiveTemplate                the template marker row from the database, falling back to
-                                          .env's DATABASE_TEMPLATE if the query fails or returns
-                                          nothing
-    Test-KitStackRunning [-Service X]    true if X (default "dms") is running
+    Show-KitUrls -Engine E               the kit's participant-facing URLs, from .env (pgAdmin only on
+                                          PostgreSQL)
+    Get-KitActiveTemplate -Project P -Engine E -Fallback F
+                                          the template marker row from the database, falling back to
+                                          F if the query fails or returns nothing valid
+    Test-KitStackRunning [-Service X] [-Project P]
+                                          true if X (default "dms") is running
 #>
 
 Set-StrictMode -Version Latest
@@ -214,22 +234,65 @@ function Get-KitEnvValue {
     return $line.Substring($Name.Length + 1)
 }
 
-# Set-KitEnvValue -Name X -Value Y -- replaces an existing X= line in place (preserving every other
-# line untouched, including any '=' inside other values) or appends X=Y if absent. Requires .env to
-# already exist.
+# Get-KitEnvProblem -Name X -- why Set-KitEnvValue can't write X into .env, or '' if it can. The
+# rule (identical in lib.sh) refuses rather than interprets, because re-implementing Compose's
+# dotenv parser is what this kit avoids (see Get-KitComposeModel):
+#   - any assignment line whose value opens a " or ' without closing it on that line: the file has a
+#     multiline value, and an X= line inside it is not an assignment, so nothing can be rewritten
+#     safely;
+#   - lines matching ^\s*(export\s+)?X\s*[=:]: zero means append; exactly one that starts X= means
+#     rewrite it; anything else (an export line, an "X: value" line, or two lines, where Compose
+#     takes the later one) is refused.
+# The .env that .env.example produces always passes.
+function Get-KitEnvProblem {
+    param([Parameter(Mandatory)][string] $Name)
+    $file = Get-KitEnvFile
+    if (-not (Test-Path -LiteralPath $file)) { return "$file does not exist" }
+    $lines = @(Get-Content -LiteralPath $file)
+    foreach ($line in $lines) {
+        if ($line -notmatch '^\s*(export\s+)?[A-Za-z_][A-Za-z0-9_.]*\s*[=:]') { continue }
+        $value = ($line -replace '^[^=:]*[=:]\s*', '')
+        if ($value.StartsWith('"')) {
+            $rest = $value.Substring(1) -replace '\\.', ''
+            if (-not $rest.Contains('"')) {
+                return '.env has a multiline quoted value, so the line to change cannot be told apart safely'
+            }
+        }
+        elseif ($value.StartsWith("'")) {
+            if (-not $value.Substring(1).Contains("'")) {
+                return '.env has a multiline quoted value, so the line to change cannot be told apart safely'
+            }
+        }
+    }
+    $pattern = '^\s*(export\s+)?' + [regex]::Escape($Name) + '\s*[=:]'
+    $matching = @($lines | Where-Object { $_ -cmatch $pattern })
+    if ($matching.Count -eq 0) { return '' }
+    if ($matching.Count -eq 1 -and $matching[0].StartsWith("$Name=", [StringComparison]::Ordinal)) { return '' }
+    return ".env sets $Name on $($matching.Count) line(s) not of the plain form $Name=value"
+}
+
+# Assert-KitEnvSettable -Name X -- see the public API comment above.
+function Assert-KitEnvSettable {
+    param([Parameter(Mandatory)][string] $Name)
+    $problem = Get-KitEnvProblem -Name $Name
+    if (-not $problem) { return }
+    Stop-KitWithError ("Cannot set $Name in $(Get-KitEnvFile) automatically: $problem. Edit .env " +
+        "by hand so it has a single plain '$Name=...' line, then run start again. Nothing was changed.")
+}
+
+# Set-KitEnvValue -Name X -Value Y -- rewrites the single X= line in place (preserving every other
+# line untouched, including any '=' inside other values) or appends X=Y if absent; refuses (fatal,
+# before writing) wherever Get-KitEnvProblem finds the line to change ambiguous.
 function Set-KitEnvValue {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
         Justification = 'Always called unconditionally by the kit''s own non-interactive scripts, never interactively, so there is no caller that would want to preview or skip the .env write with -WhatIf/-Confirm.')]
     param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][string] $Value)
+    Assert-KitEnvSettable -Name $Name
     $file = Get-KitEnvFile
-    if (-not (Test-Path -LiteralPath $file)) {
-        Stop-KitWithError "$file does not exist"
-    }
-    $pattern = '^' + [regex]::Escape($Name) + '='
     $lines = @(Get-Content -LiteralPath $file)
     $found = $false
     $newLines = foreach ($line in $lines) {
-        if ($line -match $pattern) {
+        if ($line.StartsWith("$Name=", [StringComparison]::Ordinal)) {
             $found = $true
             "$Name=$Value"
         }
@@ -367,16 +430,252 @@ function New-KitBase64Key {
 }
 
 # ------------------------------------------------------------------------------------------------
+# Compose's resolved model (DMS-1740 decision 9)
+# ------------------------------------------------------------------------------------------------
+
+# The project, the database engine and the database port decide what reset deletes, which engine's
+# checks run, and which port is probed. They are read from Compose's own resolved model, never from
+# .env directly: Compose's dotenv syntax (export, quotes, NAME: value, multiline quoted values,
+# interpolation, and exported variables winning) is wider than any re-implementation here.
+
+$script:KitSqlServerLicenseUrl = 'https://go.microsoft.com/fwlink/?linkid=857698'
+
+# Invoke-KitWithEnvironment -Values H -ScriptBlock B -- runs B with each NAME=value in hashtable H set
+# in the process environment (a $null value removes NAME), restoring every previous value (or
+# absence) in a finally. Internal plumbing for the per-call values of the model reads and `up`.
+function Invoke-KitWithEnvironment {
+    param([hashtable] $Values = @{}, [Parameter(Mandatory)][scriptblock] $ScriptBlock)
+    $saved = @{}
+    foreach ($name in $Values.Keys) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $Values[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($name, [string]$Values[$name]) }
+    }
+    try {
+        & $ScriptBlock
+    }
+    finally {
+        # A variable that was absent must be removed, not set to $null: PowerShell passes $null to
+        # a .NET string parameter as '', which would leave it defined but empty -- and Compose reads
+        # an empty DATABASE_ENGINE as unset, falling back to postgresql.
+        foreach ($name in $saved.Keys) {
+            if ($null -eq $saved[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+            else { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        }
+    }
+}
+
+# Get-KitMapValue -Map M -Path a,b,c -- M.a.b.c from ConvertFrom-Json -AsHashtable output, or '' when
+# any step is missing (Set-StrictMode makes a missing property an error on PSCustomObjects).
+function Get-KitMapValue {
+    param($Map, [string[]] $Path)
+    $node = $Map
+    foreach ($step in $Path) {
+        if ($null -eq $node) { return '' }
+        if ($step -match '^\d+$') {
+            $items = @($node)
+            $index = [int]$step
+            if ($index -ge $items.Count) { return '' }
+            $node = $items[$index]
+        }
+        elseif ($node -is [System.Collections.IDictionary]) {
+            if (-not $node.Contains($step)) { return '' }
+            $node = $node[$step]
+        }
+        else {
+            return ''
+        }
+    }
+    if ($null -eq $node) { return '' }
+    return "$node"
+}
+
+# Get-KitComposeModel [-Values H] -- reads Compose's resolved model, from $KitDir, in this process's
+# environment plus the per-call values in hashtable H (which outrank .env, even inside .env
+# interpolation; a $null value removes that variable for this read only), and returns an object
+# with:
+#   Project              the top-level name (the Compose project)
+#   Engine               AppSettings__Datastore of the config service
+#   Template             DATABASE_TEMPLATE of the init-template service
+#   DbPort               the db service's published host port
+#   MssqlBaseImageSet    db's MSSQL_BASE_IMAGE build arg is non-empty
+#   MssqlSaPasswordSet   db's MSSQL_SA_PASSWORD is non-empty
+# With no .env yet, it reads .env.example instead (--env-file is honored only when ./.env is
+# missing). Every field is validated on every read; anything else is fatal, naming the setting.
+# The model holds secrets: it stays in a local variable, never logged or written to a file.
+function Get-KitComposeModel {
+    param([hashtable] $Values = @{})
+    $ErrorActionPreference = 'Continue'
+    $envArgs = @()
+    if (-not (Test-Path -LiteralPath (Get-KitEnvFile))) { $envArgs = @('--env-file', '.env.example') }
+    $output = Invoke-KitWithEnvironment -Values $Values -ScriptBlock {
+        Push-Location $script:KitDir
+        try {
+            & docker compose @envArgs config --format json 2>&1
+        }
+        finally {
+            Pop-Location
+        }
+    }
+    $exitCode = $LASTEXITCODE
+    $errors = @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+        ForEach-Object { "$_" })
+    $json = (@($output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) -join "`n")
+    $output = $null
+    $model = $null
+    if ($exitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($json)) {
+        try { $model = $json | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { $model = $null }
+    }
+    $json = $null
+    if ($null -eq $model) {
+        if (($errors -join "`n") -match 'compose\.db-') {
+            [Console]::Error.WriteLine('ERROR: DATABASE_ENGINE must be postgresql or mssql (lowercase). Compose said:')
+        }
+        else {
+            [Console]::Error.WriteLine('ERROR: Compose could not read the kit configuration (.env). Compose said:')
+        }
+        foreach ($line in $errors) { [Console]::Error.WriteLine("  $line") }
+        exit 1
+    }
+
+    $result = [pscustomobject]@{
+        Project            = Get-KitMapValue $model @('name')
+        Engine             = Get-KitMapValue $model @('services', 'config', 'environment', 'AppSettings__Datastore')
+        Template           = Get-KitMapValue $model @('services', 'init-template', 'environment', 'DATABASE_TEMPLATE')
+        DbPort             = Get-KitMapValue $model @('services', 'db', 'ports', '0', 'published')
+        MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
+        MssqlSaPasswordSet = [bool](Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD'))
+    }
+    $model = $null
+
+    if ($result.Project -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
+        Stop-KitWithError ("Compose resolved the project name '$($result.Project)', which is not valid. " +
+            'Check KIT_PROJECT_NAME (and COMPOSE_PROJECT_NAME, if set) in .env and the environment.')
+    }
+    if ($result.Engine -cnotin @('postgresql', 'mssql')) {
+        Stop-KitWithError ('DATABASE_ENGINE must be postgresql or mssql (lowercase); Compose resolved ' +
+            "'$($result.Engine)'. Fix it in .env (or the environment) and run again.")
+    }
+    if ($result.Template -cnotin @('minimal', 'populated')) {
+        Stop-KitWithError ('DATABASE_TEMPLATE must be minimal or populated; Compose resolved ' +
+            "'$($result.Template)'. Fix it in .env (or the environment) and run again.")
+    }
+    $portVar = if ($result.Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
+    if ($result.DbPort -notmatch '^[0-9]+$') {
+        Stop-KitWithError "$portVar must be a port number; Compose resolved '$($result.DbPort)'."
+    }
+    return $result
+}
+
+# Assert-KitSessionOption -Engine E -Template T -- checks against the process environment, which
+# is exact. An exported but empty DATABASE_ENGINE would make Compose fall back to postgresql
+# silently. An option whose variable is also set in this session with a different value would
+# reach `up` while every later wrapper and raw `docker compose` used the session value.
+function Assert-KitSessionOption {
+    param([string] $Engine, [string] $Template)
+    $sessionEngine = [Environment]::GetEnvironmentVariable('DATABASE_ENGINE')
+    $sessionTemplate = [Environment]::GetEnvironmentVariable('DATABASE_TEMPLATE')
+    if ($null -ne $sessionEngine -and $sessionEngine -ceq '') {
+        Stop-KitWithError ('DATABASE_ENGINE is set but empty in this session. Remove it ' +
+            '(Remove-Item Env:DATABASE_ENGINE) or give it a value (postgresql or mssql).')
+    }
+    if ($Engine -and $null -ne $sessionEngine -and $sessionEngine -cne $Engine) {
+        Stop-KitWithError ("-DatabaseEngine $Engine conflicts with DATABASE_ENGINE=$sessionEngine set " +
+            'in this session, which later commands would use. Remove it or make them match.')
+    }
+    if ($Template -and $null -ne $sessionTemplate -and $sessionTemplate -cne $Template) {
+        Stop-KitWithError ("-Template $Template conflicts with DATABASE_TEMPLATE='$sessionTemplate' set " +
+            'in this session, which later commands would use. Remove it or make them match.')
+    }
+}
+
+# Get-KitProjectVolume -Project P -Volume V -- the name of P's V volume if it exists, matched by both
+# Compose labels (the name alone could belong to another project); '' otherwise.
+function Get-KitProjectVolume {
+    param([Parameter(Mandatory)][string] $Project, [Parameter(Mandatory)][string] $Volume)
+    $names = & docker volume ls -q --filter "label=com.docker.compose.project=$Project" `
+        --filter "label=com.docker.compose.volume=$Volume" 2>$null
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return "$(@($names | Where-Object { $_ }) | Select-Object -First 1)"
+}
+
+# Assert-KitEngineVolume -Project P -Engine E [-StartHint S] -- DMS-1740 decision 10: a database
+# initialized with one engine can't be reused by the other, so stop (changing nothing) if P already
+# holds the other engine's database volume. A restart on the matching volume proceeds.
+function Assert-KitEngineVolume {
+    param(
+        [Parameter(Mandatory)][string] $Project,
+        [Parameter(Mandatory)][string] $Engine,
+        [string] $StartHint = './start.ps1'
+    )
+    if ($Engine -ceq 'mssql') { $other = 'db-data'; $otherLabel = 'PostgreSQL' }
+    else { $other = 'mssql-data'; $otherLabel = 'SQL Server' }
+    $found = Get-KitProjectVolume -Project $Project -Volume $other
+    if (-not $found) { return }
+    Stop-KitWithError ("DATABASE_ENGINE selects $Engine, but project '$Project' already holds a " +
+        "$otherLabel database (volume $found). Switching engines needs a reset, which DELETES that " +
+        "data: run ./reset.ps1, then $StartHint. Nothing was changed.")
+}
+
+# Assert-KitSqlServerRequired -Model M -- on a SQL Server model: Compose no longer requires these (so
+# stop and reset still parse an older .env), so start does.
+function Assert-KitSqlServerRequired {
+    param([Parameter(Mandatory)] $Model)
+    if (-not $Model.MssqlBaseImageSet) {
+        Stop-KitWithError ('MSSQL_BASE_IMAGE is empty. Copy it from .env.example into .env (it pins the ' +
+            'SQL Server base image the kit builds its database image from). Nothing was started.')
+    }
+    if (-not $Model.MssqlSaPasswordSet) {
+        Stop-KitWithError ('MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from ' +
+            'three of uppercase, lowercase, digits and symbols). Nothing was started.')
+    }
+}
+
+# Confirm-KitSqlServerLicense [-Accepted] -- DMS-1740 decision 11: every SQL Server start asks; the
+# answer is never stored in a file, and any MSSQL_ACCEPT_EULA already set is ignored. Returns only
+# if the license was accepted (-Accepted, from -AcceptSqlServerEula, counts as acceptance).
+function Confirm-KitSqlServerLicense {
+    param([switch] $Accepted)
+    Write-KitLog 'SQL Server is Microsoft software. This kit runs SQL Server Developer edition, licensed for'
+    Write-KitLog "development and test only. License terms: $script:KitSqlServerLicenseUrl"
+    if ($Accepted) {
+        Write-KitLog 'License accepted with -AcceptSqlServerEula.'
+        return
+    }
+    if ([Console]::IsInputRedirected) {
+        Stop-KitWithError ('No terminal to ask whether you accept the SQL Server license terms. Read them ' +
+            "at $script:KitSqlServerLicenseUrl and re-run with -AcceptSqlServerEula to accept.")
+    }
+    $answer = Read-Host 'Do you accept the SQL Server license terms? [y/N]'
+    if ("$answer".Trim() -in @('y', 'yes')) { return }
+    Stop-KitWithError 'The SQL Server license terms were not accepted. Nothing was started.'
+}
+
+# Remove-KitEngineVolume -Project P -- DMS-1740 decision 7: `down -v` removes only volumes a selected
+# service mounts, so after it remove whatever is left of either engine's database volume and
+# pgAdmin's, matched by both labels.
+function Remove-KitEngineVolume {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Called only by reset.ps1 after its own confirmation (or -Force).')]
+    param([Parameter(Mandatory)][string] $Project)
+    foreach ($volume in @('db-data', 'mssql-data', 'pgadmin-data')) {
+        $found = Get-KitProjectVolume -Project $Project -Volume $volume
+        if (-not $found) { continue }
+        & docker volume rm $found *>$null
+        if ($LASTEXITCODE -ne 0) { Stop-KitWithError "could not remove volume $found" }
+        Write-KitLog "Removed volume $found"
+    }
+}
+
+# ------------------------------------------------------------------------------------------------
 # start.ps1 building blocks (reusable by any future wrapper)
 # ------------------------------------------------------------------------------------------------
 
-# Get-KitExistingVolumes -- names of this kit's Docker volumes, found by the Compose project label
-# (the same set `docker compose down -v`, which reset.ps1 runs, would delete). The project name is
-# KIT_PROJECT_NAME from the environment, else compose.yml's default; with .env missing there is
-# nowhere else to read it from.
+# Get-KitExistingVolumes -Project P -- names of P's Docker volumes, found by the Compose project
+# label (the same set reset.ps1 deletes).
 function Get-KitExistingVolumes {
-    $project = if ($env:KIT_PROJECT_NAME) { $env:KIT_PROJECT_NAME } else { 'edfi-pilot' }
-    $names = & docker volume ls -q --filter "label=com.docker.compose.project=$project" 2>$null
+    param([Parameter(Mandatory)][string] $Project)
+    $names = & docker volume ls -q --filter "label=com.docker.compose.project=$Project" 2>$null
     if ($LASTEXITCODE -ne 0) { return @() }
     return @($names | Where-Object { $_ })
 }
@@ -388,6 +687,7 @@ function Get-KitExistingVolumes {
 # empty cluster, and a pre-18 image on the new mount would not persist its data in db-data. So stop
 # here, before `up` can recreate the db container. Nothing is changed or deleted.
 function Assert-KitDatabaseVolume {
+    param([Parameter(Mandatory)][string] $Project)
     $image = Get-KitEnvValue -Name 'POSTGRES_IMAGE'
     if (-not $image) { return } # Compose reports the missing variable itself
     if ($image -match '^(\S*/)?postgres:(\d+)' -and [int]$Matches[2] -lt 18) {
@@ -397,10 +697,8 @@ function Assert-KitDatabaseVolume {
             'and run ./reset.ps1 -Force, then see ' +
             "'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed.")
     }
-    $project = Get-KitEnvValue -Name 'KIT_PROJECT_NAME' -Default 'edfi-pilot'
-    $volume = "${project}_db-data"
-    & docker volume inspect $volume *>$null
-    if ($LASTEXITCODE -ne 0) { return }
+    $volume = Get-KitProjectVolume -Project $Project -Volume 'db-data'
+    if (-not $volume) { return }
     $found = & docker run --rm --entrypoint sh -v "${volume}:/pgdata:ro" $image `
         -c 'cat /pgdata/PG_VERSION 2>/dev/null; exit 0' 2>$null
     if ($LASTEXITCODE -ne 0) {
@@ -445,8 +743,11 @@ function Initialize-KitEnvFile {
 
     if (-not (Test-Path -LiteralPath $envFile)) {
         # New secrets would not match an existing database or the CS state encrypted with the old
-        # keys, so refuse rather than generate them. Nothing is deleted here.
-        $volumes = @(Get-KitExistingVolumes)
+        # keys, so refuse rather than generate them. Nothing is deleted here. With .env missing,
+        # Get-KitComposeModel reads .env.example under this session's environment, so Compose applies
+        # its own precedence and normalization (KIT_PROJECT_NAME=PilotA is project pilota).
+        $model = Get-KitComposeModel
+        $volumes = @(Get-KitExistingVolumes -Project $model.Project)
         if ($volumes.Count -gt 0) {
             Stop-KitWithError (".env is missing, but this kit's Docker volumes already exist: " +
                 ($volumes -join ', ') + '. Freshly generated secrets would not match the existing ' +
@@ -464,6 +765,8 @@ function Initialize-KitEnvFile {
             CONFIGURATION_SERVICE_DATABASE_ENCRYPTION_KEY = New-KitSecret -Length 32 -Pool safe
             CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY = New-KitBase64Key -Bytes 32
             PGADMIN_DEFAULT_PASSWORD    = New-KitSecret -Length 32 -Pool safe
+            # The safe pool already meets SQL Server's sa password rule (three of four character classes).
+            MSSQL_SA_PASSWORD           = New-KitSecret -Length 32 -Pool safe
         }
 
         # Owner-only (0600) before any secret is written; Copy-Item would keep the template's mode.
@@ -481,7 +784,7 @@ function Initialize-KitEnvFile {
 
         Write-KitLog 'Generated local secrets for POSTGRES_PASSWORD, CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET,'
         Write-KitLog 'CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET, CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET, CONFIGURATION_SERVICE_DATABASE_ENCRYPTION_KEY,'
-        Write-KitLog 'CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY, and PGADMIN_DEFAULT_PASSWORD.'
+        Write-KitLog 'CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY, PGADMIN_DEFAULT_PASSWORD, and MSSQL_SA_PASSWORD.'
         Write-KitLog "Values are never printed; see $envFile if you need one of them."
         return
     }
@@ -557,18 +860,27 @@ function Test-KitPortInUse {
 # port the kit's own running service holds is skipped, so re-running start against a running stack
 # still exits 0. Only listeners reachable at BIND_ADDRESS are seen (a listener bound to some other
 # interface only is not detected; Compose then reports it).
+#
+# The database port is the one Compose resolved for db (Get-KitComposeModel), so an exported or
+# interpolated value is the one probed; its variable is POSTGRES_PORT or MSSQL_PORT by engine.
 function Assert-KitPortsFree {
+    param(
+        [Parameter(Mandatory)][string] $Project,
+        [Parameter(Mandatory)][string] $Engine,
+        [Parameter(Mandatory)][string] $DbPort
+    )
     $bind = Get-KitEnvValue -Name 'BIND_ADDRESS' -Default '127.0.0.1'
     $probeHost = if ($bind -in @('', '0.0.0.0', '::')) { '127.0.0.1' } else { $bind }
+    $dbVar = if ($Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
     $checks = @(
-        @{ Name = 'HTTPS_PORT'; Default = '443'; Service = 'nginx' },
-        @{ Name = 'HTTP_PORT'; Default = '80'; Service = 'nginx' },
-        @{ Name = 'POSTGRES_PORT'; Default = '5435'; Service = 'db' }
+        @{ Name = 'HTTPS_PORT'; Port = (Get-KitEnvValue -Name 'HTTPS_PORT' -Default '443'); Service = 'nginx' },
+        @{ Name = 'HTTP_PORT'; Port = (Get-KitEnvValue -Name 'HTTP_PORT' -Default '80'); Service = 'nginx' },
+        @{ Name = $dbVar; Port = $DbPort; Service = 'db' }
     )
     $conflicts = @()
     foreach ($check in $checks) {
-        $port = Get-KitEnvValue -Name $check.Name -Default $check.Default
-        if (Test-KitStackRunning -Service $check.Service) { continue }
+        $port = $check.Port
+        if (Test-KitStackRunning -Service $check.Service -Project $Project) { continue }
         $portNumber = 0
         if (-not [int]::TryParse($port, [ref] $portNumber)) { continue }
         if (Test-KitPortInUse -Address $probeHost -Port $portNumber) {
@@ -870,6 +1182,7 @@ function Show-KitUpFailure {
 # ------------------------------------------------------------------------------------------------
 
 function Show-KitUrls {
+    param([Parameter(Mandatory)][string] $Engine)
     $origin = Get-KitEnvValue -Name 'PUBLIC_ORIGIN' -Default 'https://localhost'
     $dmsBase = Get-KitEnvValue -Name 'DMS_PATH_BASE' -Default 'api'
     $cmsBase = Get-KitEnvValue -Name 'CONFIGURATION_SERVICE_PATH_BASE' -Default 'config'
@@ -877,28 +1190,46 @@ function Show-KitUrls {
     Write-KitLog "  Token endpoint:   $origin/$dmsBase/oauth/token"
     Write-KitLog "  CS config:       $origin/$cmsBase"
     Write-KitLog "  Swagger UI:       $origin/swagger"
-    Write-KitLog "  PGAdmin:          $origin/pgadmin"
+    if ($Engine -ceq 'postgresql') { Write-KitLog "  PGAdmin:          $origin/pgadmin" }
 }
 
-# Get-KitActiveTemplate -- the most recent kit.initialization.template row, read live from the
-# database so a stale .env DATABASE_TEMPLATE can't misreport what's actually loaded; falls back to
-# .env if the query fails (for example, the database isn't reachable) or returns no row yet.
+# Get-KitActiveTemplate -Project P -Engine E -Fallback F -- the most recent
+# kit.initialization.template row, read live from the database so a stale DATABASE_TEMPLATE can't
+# misreport what's actually loaded; F (the model's template) if the query fails, returns no row yet,
+# or returns anything but minimal/populated. The exit status is checked, not just the output: a
+# failed `exec` can print its error on stdout. On SQL Server sqlcmd reads the password from the db
+# container's own environment.
 function Get-KitActiveTemplate {
-    $db = Get-KitEnvValue -Name 'POSTGRES_DB_NAME' -Default 'edfi_datamanagementservice'
-    $sql = 'SELECT template FROM kit.initialization ORDER BY completed_at DESC LIMIT 1'
-    $result = Get-KitComposeOutput exec -T db psql -U postgres -d $db -tAc $sql
-    $value = (($result -join '') -replace '[\r\n\s]', '')
-    if ([string]::IsNullOrWhiteSpace($value)) {
-        $value = Get-KitEnvValue -Name 'DATABASE_TEMPLATE' -Default 'minimal'
+    param(
+        [Parameter(Mandatory)][string] $Project,
+        [Parameter(Mandatory)][string] $Engine,
+        [Parameter(Mandatory)][string] $Fallback
+    )
+    if ($Engine -ceq 'mssql') {
+        $query = 'SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa ' +
+            '-d "$MSSQL_DB_NAME" -b -h -1 -W -Q "SET NOCOUNT ON; ' +
+            "IF OBJECT_ID(N'kit.initialization', N'U') IS NOT NULL " +
+            'SELECT TOP 1 template FROM kit.initialization ORDER BY completed_at DESC"'
     }
+    else {
+        $query = 'psql -U postgres -d "$POSTGRES_DB" -X -tAc "SELECT template FROM kit.initialization ' +
+            'ORDER BY completed_at DESC LIMIT 1"'
+    }
+    $result = Get-KitComposeOutput -p $Project exec -T db sh -c $query
+    $value = ''
+    if ($LASTEXITCODE -eq 0) { $value = (($result -join '') -replace '[\r\n\s]', '') }
+    if ($value -cnotin @('minimal', 'populated')) { $value = $Fallback }
     return $value
 }
 
 # Test-KitStackRunning [-Service X] -- true if X (default "dms") is currently running. Used to fail
 # fast with "run start first" instead of letting `docker compose run` bring up dependencies on its
 # own (bootstrap.ps1, and later new-credential.ps1 / smoke-test.ps1).
+# An optional -Project pins the Compose project (start.ps1 passes the one it checked).
 function Test-KitStackRunning {
-    param([string] $Service = 'dms')
-    $running = @(Get-KitComposeOutput ps --status running --services)
+    param([string] $Service = 'dms', [string] $Project = '')
+    $projectArgs = @()
+    if ($Project) { $projectArgs = @('-p', $Project) }
+    $running = @(Get-KitComposeOutput @projectArgs ps --status running --services)
     return $running -contains $Service
 }

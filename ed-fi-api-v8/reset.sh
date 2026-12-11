@@ -22,12 +22,15 @@ usage() {
     cat <<'EOF'
 Usage: ./reset.sh [--force] [--start] [--help]
 
-DESTRUCTIVE. Removes every persisted volume (the database, the ApiSchema volume, the Data Standard
-download cache, and pgAdmin's data) and every file under .runtime/ except .runtime/.gitkeep -- the
-bootstrap credentials and any provisioned integration credentials become invalid. .env and the TLS
-certificate (ssl/server.crt, ssl/server.key) are kept.
+DESTRUCTIVE. Removes every persisted volume of the kit's Compose project -- the database of either
+engine (PostgreSQL's and SQL Server's), the ApiSchema volume, the Data Standard download cache, and
+pgAdmin's data -- and every file under .runtime/ except .runtime/.gitkeep: the bootstrap credentials
+and any provisioned integration credentials become invalid. .env and the TLS certificate
+(ssl/server.crt, ssl/server.key) are kept. This is also the way to switch DATABASE_ENGINE.
 
-Runs: docker compose down -v --remove-orphans
+The project is the one Compose resolves from .env and exported variables (KIT_PROJECT_NAME,
+COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
+docker volume rm for any database or pgAdmin volume of that project still left (the other engine's).
 
 Options:
   --force   Skip the interactive confirmation (for scripts and CI).
@@ -63,15 +66,19 @@ kit_require_compose
 # to upgrade from beta1) before `down`.
 kit_ensure_env
 
+# The project, resolved once from Compose's model (DMS-1740 decision 9) and used for the
+# confirmation, `down` and the volume removal alike, so the name shown is the project deleted.
+kit_compose_model
+project="$KIT_MODEL_PROJECT"
+
 if [ "$force" != true ]; then
     if [ ! -t 0 ]; then
         kit_die "no terminal attached to confirm. Re-run with --force to reset non-interactively."
     fi
-    project=$(kit_env_get KIT_PROJECT_NAME "edfi-pilot")
     cat <<EOF
-This permanently deletes, for project '$project':
-  - the PostgreSQL database volume: all Ed-Fi API v8 and CS data, including anything bootstrapped or
-    written since the last reset
+This permanently deletes, for Compose project '$project':
+  - the database volume of either engine (PostgreSQL's db-data, SQL Server's mssql-data): all
+    Ed-Fi API v8 and CS data, including anything bootstrapped or written since the last reset
   - the ApiSchema volume
   - the Data Standard download cache
   - pgAdmin's data volume
@@ -80,7 +87,8 @@ This permanently deletes, for project '$project':
 
 .env and the TLS certificate (ssl/server.crt, ssl/server.key) are kept.
 
-Runs: docker compose down -v --remove-orphans
+Runs: docker compose -p $project down -v --remove-orphans, then docker volume rm for any database
+or pgAdmin volume of that project still left.
 EOF
     printf 'Type "yes" to continue: '
     read -r confirm
@@ -90,7 +98,9 @@ EOF
     fi
 fi
 
-kit_compose down -v --remove-orphans
+kit_compose -p "$project" down -v --remove-orphans
+# `down -v` removes only volumes a selected service mounts, so the other engine's are removed here.
+kit_remove_engine_volumes "$project"
 
 if [ -d "$KIT_DIR/.runtime" ]; then
     find "$KIT_DIR/.runtime" -mindepth 1 ! -name '.gitkeep' -exec rm -rf {} +
