@@ -21,6 +21,11 @@ x-tools-image: &tools-image
       SCHEMATOOLS_SHA256: ${SCHEMATOOLS_SHA256:?SCHEMATOOLS_SHA256 must be set in .env}
       BULKLOADCLIENT_VERSION: ${BULKLOADCLIENT_VERSION:?BULKLOADCLIENT_VERSION must be set in .env}
       BULKLOADCLIENT_SHA256: ${BULKLOADCLIENT_SHA256:?BULKLOADCLIENT_SHA256 must be set in .env}
+      # The variant: a SQL Server build adds go-sqlcmd. Optional (no :?), so a .env from before the
+      # SQL Server option still parses; tools/Dockerfile fails a SQL Server build without the pins.
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      SQLCMD_VERSION: ${SQLCMD_VERSION:-}
+      SQLCMD_SHA256: ${SQLCMD_SHA256:-}
 
 # YAML anchors don't cross include: files, so each file defines its own copy.
 x-logging: &logging

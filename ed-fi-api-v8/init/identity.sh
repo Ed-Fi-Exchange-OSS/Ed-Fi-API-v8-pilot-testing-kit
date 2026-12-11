@@ -10,8 +10,9 @@
 # checks the database first and changes nothing that is already correct.
 #
 # Ported from the PowerShell recipe in dms-compose/setup-openiddict.ps1 and OpenIddict-Crypto.psm1,
-# proven against a real stack. This script uses only sh, openssl, and
-# psql (the tools image's /bin/sh is dash), because .NET is not available at container run time.
+# proven against a real stack. This script uses only sh and openssl (the tools image's /bin/sh is
+# dash), because .NET is not available at container run time. Its SQL is in the database adapter
+# lib.sh sources (db-postgresql.sh or db-mssql.sh, by DATABASE_ENGINE).
 #
 # Decision: .env is the source of truth for the three client secrets. On every
 # run this script re-derives each stored hash from the current .env value and updates it if it no
@@ -40,17 +41,13 @@ trap cleanup EXIT INT TERM
 require_env "$STEP_ENV" \
     CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET \
     CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET \
-    CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY HASH_ITERATIONS \
-    POSTGRES_DB_NAME POSTGRES_PASSWORD CONFIG_BASE_URL
+    CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY HASH_ITERATIONS CONFIG_BASE_URL
+# The selected engine's connection variables, checked here with the rest.
+kit_db_connect "$STEP_ENV"
 
 # FR-CLAIM-14: the role PilotKitAdmin needs to call Ed-Fi API v8's claim-set reload endpoint.
 # Defaulted here (not required-env) so this script still runs standalone against a stub.
 DMS_CLAIMSET_RELOAD_ROLE="${DMS_CLAIMSET_RELOAD_ROLE:-dms-management-operator}"
-
-export PGHOST=db
-export PGUSER=postgres
-export PGDATABASE="$POSTGRES_DB_NAME"
-export PGPASSWORD="$POSTGRES_PASSWORD"
 
 # ------------------------------------------------------------------------------------------------
 # Step a: validate every secret before touching the database. 32-128 characters, and at least one
@@ -114,14 +111,9 @@ unset _role_len
 
 # ------------------------------------------------------------------------------------------------
 # Step b: wait, bounded, for CS to have created its own tables. CS's database deploy creates
-# dmscs.OpenIddictApplication, dmscs.OpenIddictKey (and the rest of the dmscs schema) and the
-# pgcrypto extension; this service only runs after `config` is already healthy (compose.init.yml),
-# so this loop is a short safeguard, not the primary wait.
-#
-# Table existence and row existence must stay two separate queries. A single query that combines
-# to_regclass(...) IS NOT NULL with EXISTS (SELECT ... FROM dmscs."OpenIddictKey") fails to *plan*,
-# not just to match, when the table is absent -- the planner resolves every FROM-clause relation
-# before evaluating AND short-circuiting, so it errors instead of returning false.
+# dmscs.OpenIddictApplication, dmscs.OpenIddictKey (and the rest of the dmscs schema), and on
+# PostgreSQL the pgcrypto extension; this service only runs after `config` is already healthy
+# (compose.init.yml), so this loop is a short safeguard, not the primary wait.
 # ------------------------------------------------------------------------------------------------
 
 wait_for_cs_tables() {
@@ -129,11 +121,7 @@ wait_for_cs_tables() {
     _wait_max_attempts=30
     _wait_interval_seconds=2
     while :; do
-        _wait_result=$(kit_psql -f - <<'SQL'
-SELECT (to_regclass('dmscs."OpenIddictApplication"') IS NOT NULL
-        AND to_regclass('dmscs."OpenIddictKey"') IS NOT NULL);
-SQL
-)
+        _wait_result=$(kit_db_cs_tables_present)
         if [ "$_wait_result" = "t" ]; then
             log "$STEP_WAIT" "CS OpenIddict tables present"
             return 0
@@ -193,10 +181,7 @@ compute_secret_hash() {
 }
 
 ensure_signing_key() {
-    _key_active=$(kit_psql -f - <<'SQL'
-SELECT EXISTS (SELECT 1 FROM dmscs."OpenIddictKey" WHERE "IsActive" = TRUE);
-SQL
-)
+    _key_active=$(kit_db_signing_key_active)
     if [ "$_key_active" = "t" ]; then
         log "$STEP_KEY" "active key present, skipping"
         return 0
@@ -231,11 +216,8 @@ SQL
     fi
     _key_kid=$(printf '%s' "$_key_guid" | base64 -w0)
 
-    kit_psql -v kid="$_key_kid" -v pub="$_key_pub_b64" -v priv="$_key_priv_b64" \
-        -v enc="$CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY" -f - <<'SQL'
-INSERT INTO dmscs."OpenIddictKey" ("KeyId", "PublicKey", "PrivateKey", "IsActive")
-VALUES (:'kid', decode(:'pub', 'base64'), pgp_sym_encrypt(:'priv', :'enc'), TRUE);
-SQL
+    kit_db_insert_signing_key "$_key_kid" "$_key_pub_b64" "$_key_priv_b64" \
+        "$CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY"
     log "$STEP_KEY" "inserted a new active signing key"
 }
 
@@ -296,10 +278,7 @@ ensure_client() {
     _ec_scope="$4"
     eval "_ec_secret=\${${_ec_secret_var}}"
 
-    _ec_existing_hash=$(kit_psql -v cid="$_ec_client_id" -f - <<'SQL'
-SELECT "ClientSecret" FROM dmscs."OpenIddictApplication" WHERE "ClientId" = :'cid';
-SQL
-)
+    _ec_existing_hash=$(kit_db_client_secret "$_ec_client_id")
 
     if [ -z "$_ec_existing_hash" ]; then
         # shellcheck disable=SC2154  # _ec_secret is assigned above via eval; shellcheck can't see it
@@ -317,59 +296,9 @@ SQL
         die "$_ec_client_id" "failed to compute the client secret hash"
     fi
 
-    # One transaction per client. The initial INSERT is skipped (ON CONFLICT ... DO NOTHING) when
-    # the client already exists; the UPDATEs after it then apply to every client on every run, which
-    # is what makes an already-existing client converge to the same roles/scope/permissions/mapper a
-    # brand-new one gets, without a second code path for "existing" versus "new".
-    kit_psql -v cid="$_ec_client_id" -v name="$_ec_display_name" -v hash="$_ec_hash" -v scope="$_ec_scope" \
-        -f - <<'SQL'
-BEGIN;
-
-INSERT INTO dmscs."OpenIddictApplication"
-    ("Id", "ClientId", "ClientSecret", "DisplayName", "Type", "Permissions", "ProtocolMappers")
-VALUES (
-    gen_random_uuid(), :'cid', :'hash', :'name', 'confidential', ARRAY[:'scope']::varchar[],
-    jsonb_build_array(jsonb_build_object(
-        'claim.name', 'namespacePrefixes', 'claim.value', 'http://ed-fi.org', 'jsonType.label', 'String'))
-)
-ON CONFLICT ON CONSTRAINT "UX_OpenIddictApplication_ClientId" DO NOTHING;
-
-UPDATE dmscs."OpenIddictApplication"
-SET "ClientSecret" = :'hash'
-WHERE "ClientId" = :'cid';
-
-UPDATE dmscs."OpenIddictApplication"
-SET "Permissions" = ARRAY[:'scope']::varchar[]
-WHERE "ClientId" = :'cid';
-
-UPDATE dmscs."OpenIddictApplication"
-SET "ProtocolMappers" = COALESCE("ProtocolMappers", '[]'::jsonb) ||
-    jsonb_build_array(jsonb_build_object(
-        'claim.name', 'namespacePrefixes', 'claim.value', 'http://ed-fi.org', 'jsonType.label', 'String'))
-WHERE "ClientId" = :'cid'
-  AND NOT (COALESCE("ProtocolMappers", '[]'::jsonb) @> jsonb_build_array(jsonb_build_object(
-        'claim.name', 'namespacePrefixes', 'claim.value', 'http://ed-fi.org', 'jsonType.label', 'String')));
-
-INSERT INTO dmscs."OpenIddictRole" ("Id", "Name")
-VALUES (gen_random_uuid(), 'dms-client'), (gen_random_uuid(), 'cms-client')
-ON CONFLICT ON CONSTRAINT "UX_OpenIddictRole_Name" DO NOTHING;
-
-INSERT INTO dmscs."OpenIddictClientRole" ("ClientId", "RoleId")
-SELECT a."Id", r."Id" FROM dmscs."OpenIddictApplication" a, dmscs."OpenIddictRole" r
-WHERE a."ClientId" = :'cid' AND r."Name" IN ('dms-client', 'cms-client')
-ON CONFLICT ON CONSTRAINT "PK_OpenIddictClientRole" DO NOTHING;
-
-INSERT INTO dmscs."OpenIddictScope" ("Id", "Name", "Description")
-VALUES (gen_random_uuid(), :'scope', :'scope')
-ON CONFLICT ON CONSTRAINT "UX_OpenIddictScope_Name" DO NOTHING;
-
-INSERT INTO dmscs."OpenIddictApplicationScope" ("ApplicationId", "ScopeId")
-SELECT a."Id", s."Id" FROM dmscs."OpenIddictApplication" a, dmscs."OpenIddictScope" s
-WHERE a."ClientId" = :'cid' AND s."Name" = :'scope'
-ON CONFLICT ON CONSTRAINT "PK_OpenIddictApplicationScope" DO NOTHING;
-
-COMMIT;
-SQL
+    # One transaction per client, which creates it if missing and converges an existing one to the
+    # same secret, roles, scope, permissions and namespacePrefixes mapper a new one gets.
+    kit_db_upsert_client "$_ec_client_id" "$_ec_display_name" "$_ec_hash" "$_ec_scope"
 }
 
 ensure_client DmsConfigurationService "Ed-Fi API Configuration Service" \
@@ -383,27 +312,14 @@ ensure_client PilotKitAdmin "Pilot Kit Admin" \
 # Step g: grant PilotKitAdmin -- and only PilotKitAdmin -- the role that Ed-Fi API v8's claim-set reload
 # endpoint requires (FR-CLAIM-14). A participant integration credential (a CS /v3/
 # applications vendor client) only ever gets IdentitySettings__ClientRole (dms-client), never this
-# role, so it cannot call the endpoint. Idempotent, same ON CONFLICT pattern as the dms-client/
-# cms-client grant inside ensure_client above.
+# role, so it cannot call the endpoint. Idempotent, like the dms-client/cms-client grant inside
+# ensure_client above.
 # ------------------------------------------------------------------------------------------------
 
 ensure_extra_role() {
     _eer_client_id="$1"
     _eer_role="$2"
-    kit_psql -v cid="$_eer_client_id" -v role="$_eer_role" -f - <<'SQL'
-BEGIN;
-
-INSERT INTO dmscs."OpenIddictRole" ("Id", "Name")
-VALUES (gen_random_uuid(), :'role')
-ON CONFLICT ON CONSTRAINT "UX_OpenIddictRole_Name" DO NOTHING;
-
-INSERT INTO dmscs."OpenIddictClientRole" ("ClientId", "RoleId")
-SELECT a."Id", r."Id" FROM dmscs."OpenIddictApplication" a, dmscs."OpenIddictRole" r
-WHERE a."ClientId" = :'cid' AND r."Name" = :'role'
-ON CONFLICT ON CONSTRAINT "PK_OpenIddictClientRole" DO NOTHING;
-
-COMMIT;
-SQL
+    kit_db_grant_role "$_eer_client_id" "$_eer_role"
     log "$_eer_client_id" "has role '$_eer_role'"
 }
 

@@ -86,19 +86,6 @@ kit_curl() {
     curl -sS --connect-timeout 10 --max-time 60 "$@"
 }
 
-# kit_psql [psql args...]
-# The one place that spells out the flags every psql call in this kit must use:
-#   -v ON_ERROR_STOP=1  a failed statement stops the script instead of being silently skipped
-#   -X                  ignore ~/.psqlrc; the container has none, but this keeps behavior host-independent
-#   -q                  no "SET"/row-count chatter mixed into script output
-#   -tA                  tuples-only, unaligned; a single-column SELECT prints just the value
-# Connection parameters (PGHOST/PGUSER/PGDATABASE/PGPASSWORD) come from the caller's environment.
-# Callers pass psql variables with -v name=value and reference them as :'name' in SQL text given
-# through -f (a file or `-f -` with a heredoc): :'name' interpolation is not available inside -c.
-kit_psql() {
-    psql -v ON_ERROR_STOP=1 -X -q -tA "$@"
-}
-
 # dms_token <step> <dms_base_url> <key> <secret> -> the access_token on stdout.
 # Requests a client-credentials token directly from Ed-Fi API v8 (Ed-Fi API v8 proxies to CS's /connect/token),
 # using HTTP Basic auth with an application's key and secret -- how BulkLoadClient
@@ -396,3 +383,15 @@ cs_delete_application() {
     rm -f "$CONFIGURATION_SERVICE_REQUEST_BODY_FILE"
     printf '%s' "$CONFIGURATION_SERVICE_REQUEST_STATUS"
 }
+
+# The database engine adapter: db-postgresql.sh or db-mssql.sh, chosen by DATABASE_ENGINE
+# (postgresql when unset, as in services that never touch the database). Both define the same
+# kit_db_* functions, so the scripts that source this file stay engine-neutral; see either file.
+# SCRIPT_DIR is the directory of the sourcing script, which every init script sets before sourcing
+# this file.
+case "${DATABASE_ENGINE:-postgresql}" in
+    postgresql | mssql) ;;
+    *) die lib "DATABASE_ENGINE must be postgresql or mssql (got '${DATABASE_ENGINE}')" ;;
+esac
+# shellcheck source=./db-postgresql.sh
+. "$SCRIPT_DIR/db-${DATABASE_ENGINE:-postgresql}.sh"
