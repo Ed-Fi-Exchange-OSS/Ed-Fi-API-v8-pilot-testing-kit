@@ -39,7 +39,9 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$SCRIPT_DIR/lib.sh"
 
 require_env smoke-test INGRESS_BASE_URL INGRESS_CA_FILE DMS_PATH_BASE CONFIG_BASE_URL \
-    CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET POSTGRES_PASSWORD POSTGRES_DB_NAME
+    CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET
+# The selected engine's connection variables, for detect_template (step 10).
+kit_db_connect smoke-test
 
 RUNTIME_DIR="${RUNTIME_DIR:-/runtime}"
 CRED_FILE="$RUNTIME_DIR/bootstrap-credentials.json"
@@ -382,19 +384,12 @@ fi
 
 # ==================================================================================================
 # Step 10: assessment-style reference write, populated template only (FR-TEST-7/8). Detect the
-# template from the kit.initialization marker (kit_psql), falling back to DATABASE_TEMPLATE.
+# template from the kit.initialization marker (through the database adapter), falling back to
+# DATABASE_TEMPLATE.
 # ==================================================================================================
 
 detect_template() {
-    export PGHOST="${DB_HOST:-db}"
-    export PGPORT="${DB_PORT:-5432}"
-    export PGUSER=postgres
-    export PGDATABASE="$POSTGRES_DB_NAME"
-    export PGPASSWORD="$POSTGRES_PASSWORD"
-    _dt_row=$(kit_psql -f - 2>/dev/null <<'SQL'
-SELECT template FROM kit.initialization ORDER BY completed_at DESC LIMIT 1;
-SQL
-)
+    _dt_row=$(kit_db_current_template 2>/dev/null)
     if [ -n "${_dt_row:-}" ]; then
         printf '%s' "$_dt_row"
     else

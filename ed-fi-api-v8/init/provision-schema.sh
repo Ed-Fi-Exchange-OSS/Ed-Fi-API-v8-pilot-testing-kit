@@ -4,13 +4,15 @@
 # The Ed-Fi Alliance licenses this file to you under the Apache License, Version 2.0.
 # See the LICENSE and NOTICES files in the project root for more information.
 
-# init-schema: provisions the DS 5.2 schema (tables, indexes, and the dms."EffectiveSchema"
-# marker row) into PostgreSQL from the staged ApiSchema files, using EdFi.Api.SchemaTools (tools
-# image; see tools/README.md for the exact CLI). Runs after db and config are both healthy -- after CS has
-# already deployed its own schema, to avoid concurrent DDL against the same database -- and after
-# init-api-schema has staged the volume this mounts read-only.
+# init-schema: provisions the DS 5.2 schema (tables, indexes, and the dms.EffectiveSchema marker
+# row) into the kit's database (PostgreSQL or SQL Server, by DATABASE_ENGINE) from the staged
+# ApiSchema files, using EdFi.Api.SchemaTools (tools image; see tools/README.md for the exact CLI).
+# The dialect, connection string and hash query come from the database adapter lib.sh sources.
+# Runs after db and config are both healthy -- after CS has already deployed its own schema, to
+# avoid concurrent DDL against the same database -- and after init-api-schema has staged the volume
+# this mounts read-only.
 #
-# Idempotent: skips when dms."EffectiveSchema" already holds the hash `api-schema-tools hash`
+# Idempotent: skips when dms.EffectiveSchema already holds the hash `api-schema-tools hash`
 # computes fresh from the staged schema; dies, naming both hashes, when it holds a different one,
 # since that state needs a reset (`docker compose down -v`) rather than a re-run.
 
@@ -27,20 +29,13 @@ STEP_CHECK=check-existing
 STEP_PROVISION=provision
 STEP_VERIFY=verify
 
-require_env "$STEP_ENV" POSTGRES_PASSWORD POSTGRES_DB_NAME
+kit_db_connect "$STEP_ENV"
 
-# DB_HOST/DB_PORT and API_SCHEMA_PATH default to the compose values but are overridable, so this
-# script can be run against a local PostgreSQL and a local staged schema without a container.
-DB_HOST="${DB_HOST:-db}"
-DB_PORT="${DB_PORT:-5432}"
+# DB_HOST/DB_PORT (read by the adapter) and API_SCHEMA_PATH default to the compose values but are
+# overridable, so this script can be run against a local database and a local staged schema without
+# a container.
 API_SCHEMA_PATH="${API_SCHEMA_PATH:-/app/ApiSchema}"
 SCHEMA_FILE="$API_SCHEMA_PATH/Packages/EdFi.DataStandard52.ApiSchema/ApiSchema.json"
-
-export PGHOST="$DB_HOST"
-export PGPORT="$DB_PORT"
-export PGUSER=postgres
-export PGDATABASE="$POSTGRES_DB_NAME"
-export PGPASSWORD="$POSTGRES_PASSWORD"
 
 [ -f "$SCHEMA_FILE" ] || die "$STEP_ENV" "staged ApiSchema.json not found at $SCHEMA_FILE"
 
@@ -67,60 +62,51 @@ EOF
 log "$STEP_HASH" "expected effective schema hash: $EXPECTED_HASH"
 
 # ------------------------------------------------------------------------------------------------
-# Step b: already provisioned? Table existence and row existence stay two separate queries, as in
-# init-identity.sh: a query combining to_regclass(...) with a SELECT FROM the same absent table
-# fails to *plan*, not just to not-match.
+# Step b: already provisioned? The adapter prints the stored hash, or nothing when
+# dms.EffectiveSchema doesn't exist yet.
 # ------------------------------------------------------------------------------------------------
 
-TABLE_EXISTS=$(kit_psql -f - <<'SQL'
-SELECT (to_regclass('dms."EffectiveSchema"') IS NOT NULL);
-SQL
-)
+STORED_HASH=$(kit_db_effective_schema_hash)
 
-if [ "$TABLE_EXISTS" = "t" ]; then
-    STORED_HASH=$(kit_psql -f - <<'SQL'
-SELECT "EffectiveSchemaHash" FROM dms."EffectiveSchema" LIMIT 1;
-SQL
-)
+if [ -n "$STORED_HASH" ]; then
     if [ "$STORED_HASH" = "$EXPECTED_HASH" ]; then
-        log "$STEP_CHECK" "dms.\"EffectiveSchema\" already holds the expected hash, skipping"
+        log "$STEP_CHECK" "dms.EffectiveSchema already holds the expected hash, skipping"
         exit 0
     fi
     die "$STEP_CHECK" \
-        "dms.\"EffectiveSchema\" holds hash $STORED_HASH, expected $EXPECTED_HASH." \
+        "dms.EffectiveSchema holds hash $STORED_HASH, expected $EXPECTED_HASH." \
         "The staged ApiSchema no longer matches what was provisioned into this database." \
         "Reset with 'docker compose down -v' and start again."
 fi
 
-log "$STEP_CHECK" "dms.\"EffectiveSchema\" not present, provisioning"
+log "$STEP_CHECK" "dms.EffectiveSchema not present, provisioning"
 
 # ------------------------------------------------------------------------------------------------
-# Step c: provision. The connection string carries POSTGRES_PASSWORD, so it is only ever passed as
-# an argv value to api-schema-tools -- never echoed or logged.
+# Step c: provision. The connection string carries the database password. It is passed only as
+# api-schema-tools' --connection-string argument, the kit's one accepted exception to "no secrets
+# in argv": SchemaTools has no other way to take it, and it stays inside this one-shot container.
+# It is never echoed or logged.
 # ------------------------------------------------------------------------------------------------
 
-CONNECTION_STRING="Host=${DB_HOST};Port=${DB_PORT};Database=${POSTGRES_DB_NAME};"
-CONNECTION_STRING="${CONNECTION_STRING}Username=postgres;Password=${POSTGRES_PASSWORD}"
+DIALECT=$(kit_db_provision_dialect)
+CONNECTION_STRING=$(kit_db_provision_connection_string)
 
 api-schema-tools ddl provision \
     --schema "$SCHEMA_FILE" \
     --connection-string "$CONNECTION_STRING" \
-    --dialect pgsql \
+    --dialect "$DIALECT" \
     --create-database \
     || die "$STEP_PROVISION" "api-schema-tools ddl provision failed"
 
-log "$STEP_PROVISION" "provisioning complete"
+log "$STEP_PROVISION" "provisioning complete (dialect $DIALECT)"
 
 # ------------------------------------------------------------------------------------------------
 # Step d: verify the stored hash matches what was expected.
 # ------------------------------------------------------------------------------------------------
 
-STORED_HASH=$(kit_psql -f - <<'SQL'
-SELECT "EffectiveSchemaHash" FROM dms."EffectiveSchema" LIMIT 1;
-SQL
-)
+STORED_HASH=$(kit_db_effective_schema_hash)
 if [ "$STORED_HASH" != "$EXPECTED_HASH" ]; then
     die "$STEP_VERIFY" \
-        "after provisioning, dms.\"EffectiveSchema\" holds hash $STORED_HASH, expected $EXPECTED_HASH"
+        "after provisioning, dms.EffectiveSchema holds hash '$STORED_HASH', expected $EXPECTED_HASH"
 fi
-log "$STEP_VERIFY" "dms.\"EffectiveSchema\" hash verified: $EXPECTED_HASH"
+log "$STEP_VERIFY" "dms.EffectiveSchema hash verified: $EXPECTED_HASH"

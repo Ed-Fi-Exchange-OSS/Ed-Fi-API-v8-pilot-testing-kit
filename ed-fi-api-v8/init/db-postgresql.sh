@@ -29,6 +29,7 @@ kit_psql() {
 kit_db_connect() {
     require_env "$1" POSTGRES_DB_NAME POSTGRES_PASSWORD
     export PGHOST="${DB_HOST:-db}"
+    export PGPORT="${DB_PORT:-5432}"
     export PGUSER=postgres
     export PGDATABASE="$POSTGRES_DB_NAME"
     export PGPASSWORD="$POSTGRES_PASSWORD"
@@ -151,4 +152,115 @@ ON CONFLICT ON CONSTRAINT "PK_OpenIddictClientRole" DO NOTHING;
 
 COMMIT;
 SQL
+}
+
+# ------------------------------------------------------------------------------------------------
+# Schema provisioning (init/provision-schema.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_effective_schema_hash -> the hash stored in dms."EffectiveSchema", or nothing if the table
+# doesn't exist yet. Table existence and row existence stay two separate queries, as in
+# kit_db_cs_tables_present: a query combining to_regclass(...) with a SELECT FROM the same absent
+# table fails to *plan*, not just to not-match.
+kit_db_effective_schema_hash() {
+    _kesh_exists=$(kit_psql -f - <<'SQL'
+SELECT (to_regclass('dms."EffectiveSchema"') IS NOT NULL);
+SQL
+) || return 1
+    [ "$_kesh_exists" = "t" ] || return 0
+    kit_psql -f - <<'SQL'
+SELECT "EffectiveSchemaHash" FROM dms."EffectiveSchema" LIMIT 1;
+SQL
+}
+
+# kit_db_provision_dialect -> the api-schema-tools --dialect for this engine.
+kit_db_provision_dialect() {
+    printf 'pgsql'
+}
+
+# kit_db_provision_connection_string -> the connection string api-schema-tools ddl provision uses.
+# It carries the password: callers pass it only as that one argument, never log it.
+kit_db_provision_connection_string() {
+    printf 'Host=%s;Port=%s;Database=%s;Username=postgres;Password=%s' \
+        "${DB_HOST:-db}" "${DB_PORT:-5432}" "$POSTGRES_DB_NAME" "$POSTGRES_PASSWORD"
+}
+
+# ------------------------------------------------------------------------------------------------
+# Data store registration (init/datastore.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_datastore_provider -> CS's provider value for this engine (lowercase; CS rejects
+# "PostgreSQL").
+kit_db_datastore_provider() {
+    printf 'postgresql'
+}
+
+# kit_db_datastore_connection_string -> the connection string Ed-Fi API v8 uses for its data, as
+# registered in CS. DMS_DB_MAX_POOL_SIZE feeds Npgsql's "Maximum Pool Size", not CS's pool. It
+# carries the password: callers put it only in the request body, never in a log line.
+kit_db_datastore_connection_string() {
+    printf 'host=db;port=5432;username=postgres;password=%s;database=%s;Maximum Pool Size=%s;' \
+        "$POSTGRES_PASSWORD" "$POSTGRES_DB_NAME" "$DMS_DB_MAX_POOL_SIZE"
+}
+
+# ------------------------------------------------------------------------------------------------
+# The initialization marker (init/template.sh, read by smoke-test.sh and new-credential.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_marker_ensure: creates the kit-owned marker table (schema kit, table initialization) if
+# it doesn't exist.
+kit_db_marker_ensure() {
+    kit_psql -f - <<'SQL'
+CREATE SCHEMA IF NOT EXISTS kit;
+CREATE TABLE IF NOT EXISTS kit.initialization (
+    template TEXT NOT NULL,
+    data_standard_version TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    completed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+SQL
+}
+
+# kit_db_marker_read -> "<template>|<data standard version>|<content sha256>" from the newest
+# marker row, or nothing if there is none.
+kit_db_marker_read() {
+    kit_psql -f - <<'SQL'
+SELECT template || '|' || data_standard_version || '|' || content_sha256
+FROM kit.initialization
+ORDER BY completed_at DESC
+LIMIT 1;
+SQL
+}
+
+# kit_db_marker_write <template> <data standard version> <content sha256>
+kit_db_marker_write() {
+    kit_psql -v template="$1" -v ds_version="$2" -v pin="$3" -f - <<'SQL'
+INSERT INTO kit.initialization (template, data_standard_version, content_sha256, completed_at)
+VALUES (:'template', :'ds_version', :'pin', now());
+SQL
+}
+
+# kit_db_current_template -> the template in the newest marker row. Fails (nonzero, an error on
+# stderr) if the marker table doesn't exist; callers fall back to DATABASE_TEMPLATE.
+kit_db_current_template() {
+    kit_psql -f - <<'SQL'
+SELECT template FROM kit.initialization ORDER BY completed_at DESC LIMIT 1;
+SQL
+}
+
+# ------------------------------------------------------------------------------------------------
+# Verification counts (init/template.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_row_count <descriptor|student|school|school-year-type> -> the table's row count. Only this
+# closed list of tables, generated from the DS 5.2 ApiSchema (names confirmed with
+# `api-schema-tools ddl emit`); anything else dies.
+kit_db_row_count() {
+    case "$1" in
+        descriptor) kit_psql -c 'SELECT count(*) FROM dms."Descriptor";' ;;
+        student) kit_psql -c 'SELECT count(*) FROM edfi."Student";' ;;
+        school) kit_psql -c 'SELECT count(*) FROM edfi."School";' ;;
+        school-year-type) kit_psql -c 'SELECT count(*) FROM edfi."SchoolYearType";' ;;
+        *) die db-postgresql "kit_db_row_count: unknown table key '$1'" ;;
+    esac
 }

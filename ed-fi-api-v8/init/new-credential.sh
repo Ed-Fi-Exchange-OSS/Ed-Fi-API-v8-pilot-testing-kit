@@ -204,8 +204,9 @@ fi
 
 require_env "$STEP_ARGS" \
     CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET CONFIG_BASE_URL DMS_BASE_URL \
-    INGRESS_BASE_URL INGRESS_CA_FILE PUBLIC_ORIGIN DMS_PATH_BASE \
-    POSTGRES_PASSWORD POSTGRES_DB_NAME
+    INGRESS_BASE_URL INGRESS_CA_FILE PUBLIC_ORIGIN DMS_PATH_BASE
+# The selected engine's connection variables, for determine_template (step d).
+kit_db_connect "$STEP_ARGS"
 
 BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/bootstrap}"
 RUNTIME_DIR="${RUNTIME_DIR:-/runtime}"
@@ -262,15 +263,7 @@ check_uniqueness
 # ------------------------------------------------------------------------------------------------
 
 determine_template() {
-    export PGHOST="${DB_HOST:-db}"
-    export PGPORT="${DB_PORT:-5432}"
-    export PGUSER=postgres
-    export PGDATABASE="$POSTGRES_DB_NAME"
-    export PGPASSWORD="$POSTGRES_PASSWORD"
-
-    _dt_row=$(kit_psql -c \
-        "SELECT template FROM kit.initialization ORDER BY completed_at DESC LIMIT 1;" \
-        2>"$WORK_DIR/psql-err") || _dt_row=""
+    _dt_row=$(kit_db_current_template 2>"$WORK_DIR/db-err") || _dt_row=""
 
     if [ -n "$_dt_row" ]; then
         TEMPLATE="$_dt_row"

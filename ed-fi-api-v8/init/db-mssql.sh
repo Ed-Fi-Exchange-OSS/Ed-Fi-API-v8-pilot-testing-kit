@@ -49,7 +49,8 @@ kit_sqlcmd() {
         fi
     done
 
-    if ! SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" sqlcmd -S "${DB_HOST:-db}" -U sa -d "$MSSQL_DB_NAME" \
+    if ! SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" sqlcmd -S "${DB_HOST:-db}${DB_PORT:+,$DB_PORT}" \
+        -U sa -d "$MSSQL_DB_NAME" \
         -C -b -h -1 -W <"$_ksq_script" >"$_ksq_output" 2>&1; then
         cat "$_ksq_output" >&2
         rm -f "$_ksq_script" "$_ksq_output"
@@ -236,4 +237,128 @@ WHERE a.ClientId = N'$(KIT_SQL_CID)' AND r.Name = N'$(KIT_SQL_ROLE)'
 
 COMMIT TRANSACTION;
 SQL
+}
+
+# ------------------------------------------------------------------------------------------------
+# Schema provisioning (init/provision-schema.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_effective_schema_hash -> the hash stored in dms.EffectiveSchema, or nothing if the table
+# doesn't exist yet. SQL Server resolves the absent table only when the IF branch runs, so one batch
+# is enough.
+kit_db_effective_schema_hash() {
+    kit_sqlcmd <<'SQL'
+IF OBJECT_ID(N'dms.EffectiveSchema', N'U') IS NOT NULL
+    SELECT TOP 1 EffectiveSchemaHash FROM dms.EffectiveSchema;
+SQL
+}
+
+# kit_db_provision_dialect -> the api-schema-tools --dialect for this engine.
+kit_db_provision_dialect() {
+    printf 'mssql'
+}
+
+# kit_db_provision_connection_string -> the connection string api-schema-tools ddl provision uses.
+# It carries the password: callers pass it only as that one argument, never log it.
+kit_db_provision_connection_string() {
+    printf 'Server=%s;Database=%s;User Id=sa;Password=%s;TrustServerCertificate=true;' \
+        "${DB_HOST:-db}${DB_PORT:+,$DB_PORT}" "$MSSQL_DB_NAME" "$MSSQL_SA_PASSWORD"
+}
+
+# ------------------------------------------------------------------------------------------------
+# Data store registration (init/datastore.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_datastore_provider -> CS's provider value for this engine. CS accepts only "postgresql"
+# and "sqlserver" (DataStoreInsertCommand), so not "mssql".
+kit_db_datastore_provider() {
+    printf 'sqlserver'
+}
+
+# kit_db_datastore_connection_string -> the connection string Ed-Fi API v8 uses for its data, as
+# registered in CS. DMS_DB_MAX_POOL_SIZE feeds SqlClient's "Max Pool Size", not CS's pool. It
+# carries the password: callers put it only in the request body, never in a log line.
+kit_db_datastore_connection_string() {
+    printf 'Server=db;Database=%s;User Id=sa;Password=%s;TrustServerCertificate=true;Max Pool Size=%s;' \
+        "$MSSQL_DB_NAME" "$MSSQL_SA_PASSWORD" "$DMS_DB_MAX_POOL_SIZE"
+}
+
+# ------------------------------------------------------------------------------------------------
+# The initialization marker (init/template.sh, read by smoke-test.sh and new-credential.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_marker_ensure: creates the kit-owned marker table (schema kit, table initialization) if
+# it doesn't exist. CREATE SCHEMA must be alone in its batch, hence EXEC.
+kit_db_marker_ensure() {
+    kit_sqlcmd <<'SQL'
+IF SCHEMA_ID(N'kit') IS NULL
+    EXEC(N'CREATE SCHEMA kit');
+IF OBJECT_ID(N'kit.initialization', N'U') IS NULL
+    CREATE TABLE kit.initialization (
+        template NVARCHAR(100) NOT NULL,
+        data_standard_version NVARCHAR(100) NOT NULL,
+        content_sha256 NVARCHAR(100) NOT NULL,
+        completed_at DATETIMEOFFSET NOT NULL
+            CONSTRAINT DF_kit_initialization_completed_at DEFAULT SYSDATETIMEOFFSET()
+    );
+SQL
+}
+
+# kit_db_marker_read -> "<template>|<data standard version>|<content sha256>" from the newest
+# marker row, or nothing if there is none.
+kit_db_marker_read() {
+    kit_sqlcmd <<'SQL'
+SELECT TOP 1 template + N'|' + data_standard_version + N'|' + content_sha256
+FROM kit.initialization
+ORDER BY completed_at DESC;
+SQL
+}
+
+# kit_db_marker_write <template> <data standard version> <content sha256>
+kit_db_marker_write() {
+    _kit_mssql_check "DATABASE_TEMPLATE" "$1" 'a-z'
+    _kit_mssql_check "DATA_STANDARD_VERSION" "$2" 'A-Za-z0-9.-'
+    _kit_mssql_check "DATA_STANDARD_CONTENT_SHA256" "$3" 'A-Fa-f0-9'
+    KIT_SQL_TEMPLATE="$1" KIT_SQL_DS_VERSION="$2" KIT_SQL_PIN="$3" kit_sqlcmd <<'SQL'
+INSERT INTO kit.initialization (template, data_standard_version, content_sha256, completed_at)
+VALUES (N'$(KIT_SQL_TEMPLATE)', N'$(KIT_SQL_DS_VERSION)', N'$(KIT_SQL_PIN)', SYSDATETIMEOFFSET());
+SQL
+}
+
+# kit_db_current_template -> the template in the newest marker row, or nothing if the marker table
+# or its row doesn't exist yet; callers fall back to DATABASE_TEMPLATE.
+kit_db_current_template() {
+    kit_sqlcmd <<'SQL'
+IF OBJECT_ID(N'kit.initialization', N'U') IS NOT NULL
+    SELECT TOP 1 template FROM kit.initialization ORDER BY completed_at DESC;
+SQL
+}
+
+# ------------------------------------------------------------------------------------------------
+# Verification counts (init/template.sh)
+# ------------------------------------------------------------------------------------------------
+
+# kit_db_row_count <descriptor|student|school|school-year-type> -> the table's row count. Only this
+# closed list of tables, generated from the DS 5.2 ApiSchema (names confirmed with
+# `api-schema-tools ddl emit --dialect mssql`); anything else dies.
+kit_db_row_count() {
+    case "$1" in
+        descriptor) kit_sqlcmd <<'SQL'
+SELECT COUNT_BIG(*) FROM dms.Descriptor;
+SQL
+            ;;
+        student) kit_sqlcmd <<'SQL'
+SELECT COUNT_BIG(*) FROM edfi.Student;
+SQL
+            ;;
+        school) kit_sqlcmd <<'SQL'
+SELECT COUNT_BIG(*) FROM edfi.School;
+SQL
+            ;;
+        school-year-type) kit_sqlcmd <<'SQL'
+SELECT COUNT_BIG(*) FROM edfi.SchoolYearType;
+SQL
+            ;;
+        *) die db-mssql "kit_db_row_count: unknown table key '$1'" ;;
+    esac
 }

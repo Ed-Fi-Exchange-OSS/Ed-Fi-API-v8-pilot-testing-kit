@@ -47,7 +47,6 @@ SEED_NAMESPACE_PREFIXES="uri://ed-fi.org,uri://gbisd.edu"
 
 require_env "$STEP_ENV" \
     DATABASE_TEMPLATE CONFIG_BASE_URL DMS_BASE_URL CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET \
-    POSTGRES_PASSWORD POSTGRES_DB_NAME \
     DATA_STANDARD_URL DATA_STANDARD_VERSION DATA_STANDARD_CONTENT_SHA256 \
     DATA_STANDARD_SAMPLES_SHA256 POPULATED_SEED_EDORG_IDS
 
@@ -63,11 +62,9 @@ case "$DATABASE_TEMPLATE" in
         ;;
 esac
 
-export PGHOST="${DB_HOST:-db}"
-export PGPORT="${DB_PORT:-5432}"
-export PGUSER=postgres
-export PGDATABASE="$POSTGRES_DB_NAME"
-export PGPASSWORD="$POSTGRES_PASSWORD"
+# The selected engine's connection variables; the marker and the verification counts below go
+# through the database adapter lib.sh sources.
+kit_db_connect "$STEP_ENV"
 
 # A private scratch directory for extraction and CS response bodies. Removed on exit either way.
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/init-template.XXXXXX")
@@ -83,26 +80,8 @@ trap cleanup EXIT INT TERM
 # (FR-TMPL-5).
 # ------------------------------------------------------------------------------------------------
 
-ensure_marker_table() {
-    kit_psql -f - <<'SQL'
-CREATE SCHEMA IF NOT EXISTS kit;
-CREATE TABLE IF NOT EXISTS kit.initialization (
-    template TEXT NOT NULL,
-    data_standard_version TEXT NOT NULL,
-    content_sha256 TEXT NOT NULL,
-    completed_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-SQL
-}
-
 check_marker() {
-    _cm_row=$(kit_psql -f - <<'SQL'
-SELECT template || '|' || data_standard_version || '|' || content_sha256
-FROM kit.initialization
-ORDER BY completed_at DESC
-LIMIT 1;
-SQL
-)
+    _cm_row=$(kit_db_marker_read)
     [ -n "$_cm_row" ] || return 0
 
     _cm_existing_template=${_cm_row%%|*}
@@ -119,7 +98,7 @@ SQL
     exit 0
 }
 
-ensure_marker_table
+kit_db_marker_ensure
 check_marker
 log "$STEP_MARKER" "no marker found, loading template '$DATABASE_TEMPLATE'"
 
@@ -420,55 +399,46 @@ if [ "$DATABASE_TEMPLATE" = "populated" ]; then
 fi
 
 # ------------------------------------------------------------------------------------------------
-# Step h: verify. SeedLoader has no Read, so this reads directly from PostgreSQL
-# instead of the API. Populated also checks students and schools, in edfi."Student"/edfi."School"
-# (relational tables generated from the DS 5.2 ApiSchema -- confirmed by name against a real
-# `api-schema-tools ddl emit`/`ddl provision` run, not guessed).
+# Step h: verify. SeedLoader has no Read, so this reads the database directly (through the adapter)
+# instead of the API. Populated also checks students and schools, in edfi.Student/edfi.School
+# (relational tables generated from the DS 5.2 ApiSchema -- confirmed by name for both dialects
+# against a real `api-schema-tools ddl emit` run, not guessed).
 # ------------------------------------------------------------------------------------------------
 
 verify_load() {
-    _vl_count=$(kit_psql -f - <<'SQL'
-SELECT count(*) FROM dms."Descriptor";
-SQL
-)
+    _vl_count=$(kit_db_row_count descriptor)
     case "$_vl_count" in
         '' | *[!0-9]*)
-            die "$STEP_VERIFY" "could not read a numeric count from dms.\"Descriptor\" (got '$_vl_count')"
+            die "$STEP_VERIFY" "could not read a numeric count from dms.Descriptor (got '$_vl_count')"
             ;;
     esac
     if [ "$_vl_count" -eq 0 ]; then
-        die "$STEP_VERIFY" "dms.\"Descriptor\" has 0 rows after loading; expected more than 0"
+        die "$STEP_VERIFY" "dms.Descriptor has 0 rows after loading; expected more than 0"
     fi
-    log "$STEP_VERIFY" "dms.\"Descriptor\" has $_vl_count rows (baseline: 3303 on a clean minimal load)"
+    log "$STEP_VERIFY" "dms.Descriptor has $_vl_count rows (baseline: 3303 on a clean minimal load)"
 
     if [ "$DATABASE_TEMPLATE" = "populated" ]; then
-        _vl_student_count=$(kit_psql -f - <<'SQL'
-SELECT count(*) FROM edfi."Student";
-SQL
-)
+        _vl_student_count=$(kit_db_row_count student)
         case "$_vl_student_count" in
             '' | *[!0-9]*)
                 die "$STEP_VERIFY" \
-                    "could not read a numeric count from edfi.\"Student\" (got '$_vl_student_count')"
+                    "could not read a numeric count from edfi.Student (got '$_vl_student_count')"
                 ;;
         esac
         if [ "$_vl_student_count" -eq 0 ]; then
-            die "$STEP_VERIFY" "edfi.\"Student\" has 0 rows after a populated load; expected more than 0"
+            die "$STEP_VERIFY" "edfi.Student has 0 rows after a populated load; expected more than 0"
         fi
 
-        _vl_school_count=$(kit_psql -f - <<'SQL'
-SELECT count(*) FROM edfi."School";
-SQL
-)
+        _vl_school_count=$(kit_db_row_count school)
         case "$_vl_school_count" in
             '' | *[!0-9]*)
                 die "$STEP_VERIFY" \
-                    "could not read a numeric count from edfi.\"School\" (got '$_vl_school_count')"
+                    "could not read a numeric count from edfi.School (got '$_vl_school_count')"
                 ;;
         esac
 
         log "$STEP_VERIFY" \
-            "edfi.\"Student\" has $_vl_student_count rows, edfi.\"School\" has $_vl_school_count rows" \
+            "edfi.Student has $_vl_student_count rows, edfi.School has $_vl_school_count rows" \
             "(baseline: 960 students, 3 schools)"
     fi
 }
@@ -481,11 +451,7 @@ verify_load
 # ------------------------------------------------------------------------------------------------
 
 write_marker() {
-    kit_psql -v template="$DATABASE_TEMPLATE" -v ds_version="$DATA_STANDARD_VERSION" \
-        -v pin="$DATA_STANDARD_CONTENT_SHA256" -f - <<'SQL'
-INSERT INTO kit.initialization (template, data_standard_version, content_sha256, completed_at)
-VALUES (:'template', :'ds_version', :'pin', now());
-SQL
+    kit_db_marker_write "$DATABASE_TEMPLATE" "$DATA_STANDARD_VERSION" "$DATA_STANDARD_CONTENT_SHA256"
     log "$STEP_MARKER" "wrote the initialization marker (template=$DATABASE_TEMPLATE)"
 }
 
