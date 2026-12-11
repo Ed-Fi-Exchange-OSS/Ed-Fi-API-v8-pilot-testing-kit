@@ -20,9 +20,9 @@
     (docker compose run -e).
 
     Exercises the same requests http/smoke.http documents: a token, Discovery, a descriptor read, a
-    write and read-back, offset/limit and cursor paging, a change-query extract, an ETag update plus
-    a stale-ETag 412, a deliberately invalid request, and (on the populated template only) an
-    assessment-style reference write. Prints one PASS/FAIL/SKIP line per step and a summary, and
+    write and read-back, a session in school year 2050, offset/limit and cursor paging, a
+    change-query extract, an ETag update plus a stale-ETag 412, a deliberately invalid request, and
+    (on the populated template only) an assessment-style reference write. Prints one PASS/FAIL/SKIP line per step and a summary, and
     exits non-zero if any step failed.
 
 .PARAMETER CheckEdorgsOnly

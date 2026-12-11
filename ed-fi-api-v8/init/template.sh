@@ -342,7 +342,7 @@ DMS_TOKEN=$(dms_token "$STEP_TOKEN" "$DMS_BASE_URL" "$CONFIGURATION_SERVICE_APPL
 log "$STEP_TOKEN" "obtained an Ed-Fi API v8 token for the SeedLoader credential"
 
 # ------------------------------------------------------------------------------------------------
-# Step f: SchoolYearType, 1991-2037. v5.x models it as a closed XSD enumeration with no interchange,
+# Step f: SchoolYearType, 1991-2050. v5.x models it as a closed XSD enumeration with no interchange,
 # so it is POSTed directly through the REST API before any bulk pass (upstream
 # Invoke-SchoolYearTypeRestPrecondition). Re-POST returns 200 (an upsert), so both 200 and 201 are
 # accepted -- this step is safe to repeat even though the marker check above normally prevents that.
@@ -363,7 +363,7 @@ seed_school_year_types() {
     _syt_current=$(current_school_year)
     _syt_created=0
     _syt_year=1991
-    while [ "$_syt_year" -le 2037 ]; do
+    while [ "$_syt_year" -le 2050 ]; do
         _syt_prev=$((_syt_year - 1))
         if [ "$_syt_year" -eq "$_syt_current" ]; then _syt_is_current=true; else _syt_is_current=false; fi
         _syt_body=$(jq -n --argjson year "$_syt_year" --arg desc "${_syt_prev}-${_syt_year}" \
@@ -384,7 +384,7 @@ seed_school_year_types() {
         esac
         _syt_year=$((_syt_year + 1))
     done
-    log "$STEP_SCHOOLYEAR" "seeded $_syt_created schoolYearTypes rows (1991-2037), current=$_syt_current"
+    log "$STEP_SCHOOLYEAR" "seeded $_syt_created schoolYearTypes rows (1991-2050), current=$_syt_current"
 }
 
 seed_school_year_types

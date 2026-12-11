@@ -276,10 +276,10 @@ successful run means the credential already works end to end with no extra confi
 .\smoke-test.ps1
 ```
 
-Exercises a token request, Discovery, a descriptor read, a write and read-back, limit/offset and
-cursor paging, a change-query extract, an ETag update plus a deliberately stale ETag, a
-deliberately invalid request, and -- only on the populated template -- an assessment-style
-reference write. Prints one PASS/FAIL/SKIP line per step and a summary, and exits non-zero if
+Exercises a token request, Discovery, a descriptor read, a write and read-back, a session in
+school year 2050 (the last seeded school year), limit/offset and cursor paging, a change-query
+extract, an ETag update plus a deliberately stale ETag, a deliberately invalid request, and -- only
+on the populated template -- an assessment-style reference write. Prints one PASS/FAIL/SKIP line per step and a summary, and exits non-zero if
 anything failed.
 
 To diagnose an authorization failure (for example a `403` in the assessment step), add `--debug`

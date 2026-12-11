@@ -22,7 +22,8 @@
 #   2. Discovery (FR-FEAT-2)                7. change query (FR-FEAT-4)
 #   3. descriptor list                      8. ETag If-Match + stale 412 (FR-FEAT-6)
 #   4. write + read-back                    9. deliberately invalid POST (FR-TEST-3)
-#   5. offset/limit paging (FR-FEAT-7)     10. assessment-style write -- populated only (FR-TEST-7/8)
+#  4b. session in school year 2050         10. assessment-style write -- populated only (FR-TEST-7/8)
+#   5. offset/limit paging (FR-FEAT-7)
 # Plus two ingress-level checks: the /data/v3 rewrite and the HTTP-to-HTTPS redirect
 #, both best-effort from inside the Compose network.
 #
@@ -246,6 +247,40 @@ case "$RESP_STATUS" in
     *)
         record_fail write-read-back \
             "POST feederSchoolAssociations returned HTTP $RESP_STATUS: $(cat "$RESP_BODY_FILE")"
+        ;;
+esac
+
+# ==================================================================================================
+# Step 4b: a session in school year 2050, the last seeded SchoolYearType (template.sh step f). It
+# fails if the seed stops earlier, because the session's schoolYearTypeReference wouldn't resolve.
+# The natural key (schoolId + schoolYear + sessionName) is fixed, so a rerun upserts (200).
+# ==================================================================================================
+
+_session_name="Kit smoke 2049-2050"
+_session_body=$(jq -n --arg name "$_session_name" \
+    '{schoolReference: {schoolId: 990003}, schoolYearTypeReference: {schoolYear: 2050},
+      sessionName: $name, termDescriptor: "uri://ed-fi.org/TermDescriptor#Fall Semester",
+      beginDate: "2049-08-15", endDate: "2049-12-20", totalInstructionalDays: 80}')
+http_request POST "$SMOKE_BASE/data/ed-fi/sessions" \
+    --header "$AUTH_HEADER" --header "Content-Type: application/json" --data "$_session_body"
+case "$RESP_STATUS" in
+    200 | 201)
+        http_request GET "$SMOKE_BASE/data/ed-fi/sessions" --get \
+            --data-urlencode "schoolId=990003" --data-urlencode "schoolYear=2050" \
+            --data-urlencode "sessionName=$_session_name" --header "$AUTH_HEADER"
+        if [ "$RESP_STATUS" = "200" ] &&
+            [ "$(jq 'length' "$RESP_BODY_FILE" 2>/dev/null)" = "1" ] &&
+            [ "$(jq '.[0].schoolYearTypeReference.schoolYear' "$RESP_BODY_FILE" 2>/dev/null)" = "2050" ]; then
+            record_pass school-year-2050 "wrote and read back sessions '$_session_name' in school year 2050"
+        else
+            record_fail school-year-2050 \
+                "read-back GET returned HTTP $RESP_STATUS, an unexpected row count, or a school year" \
+                "other than 2050: $(cat "$RESP_BODY_FILE")"
+        fi
+        ;;
+    *)
+        record_fail school-year-2050 \
+            "POST sessions (school year 2050) returned HTTP $RESP_STATUS: $(cat "$RESP_BODY_FILE")"
         ;;
 esac
 
