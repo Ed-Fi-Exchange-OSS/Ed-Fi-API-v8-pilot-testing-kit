@@ -126,7 +126,8 @@ These apply only with `DATABASE_ENGINE=mssql`; see
   `The SQL Server license terms were not accepted. Nothing was started.` With no terminal to ask
   (a script, CI, or redirected input), it stops with `No terminal to ask whether you accept the SQL
   Server license terms`. Pass `--accept-sql-server-eula` (Bash) or `-AcceptSqlServerEula`
-  (PowerShell) to accept without the question.
+  (PowerShell) to accept without the question. `reset` with `--start` takes the same option and
+  passes it on; see [Volume reset](#volume-reset).
 - **`start` says `MSSQL_BASE_IMAGE is empty` or `MSSQL_SA_PASSWORD is empty`.** Your `.env` predates
   the SQL Server option. Copy the SQL Server section from `.env.example` into `.env`, and set your
   own `MSSQL_SA_PASSWORD`: at least 8 characters, from three of uppercase, lowercase, digits, and
@@ -189,7 +190,13 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh            # prompts for confirmation, shows exactly what will be removed
 ./reset.sh --force     # skips the prompt (for scripts and CI)
 ./reset.sh --force --start   # reset, then start again immediately
+./reset.sh --force --start --accept-sql-server-eula   # the same on SQL Server, with no terminal
 ```
+
+On SQL Server, `--start` first makes the checks start would make on the SQL Server settings, and
+with no terminal attached it needs `--accept-sql-server-eula` (PowerShell: `-AcceptSqlServerEula`),
+which it passes on to start. If either is missing, it stops before deleting anything. The option is
+accepted only together with `--start`.
 
 It removes the database volume (PostgreSQL's or SQL Server's), the ApiSchema volume, the Data
 Standard download cache, PGAdmin's data volume, and every file under `.runtime/` except `.gitkeep`

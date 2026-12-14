@@ -27,11 +27,20 @@
     anything other than "yes" -- or running without -Force with no terminal attached to ask --
     changes nothing and exits non-zero.
 
+    With -Start on SQL Server (DATABASE_ENGINE=mssql), it first runs the checks start.ps1 would make
+    on the SQL Server settings (MSSQL_BASE_IMAGE, MSSQL_SA_PASSWORD), and, with input redirected and
+    no -AcceptSqlServerEula, stops: either way, before anything is deleted, so a reset never leaves a
+    start it can already tell would fail. Without -Start, none of that applies.
+
 .PARAMETER Force
     Skip the interactive confirmation (for scripts and CI).
 
 .PARAMETER Start
     After resetting, run start.ps1.
+
+.PARAMETER AcceptSqlServerEula
+    With -Start only: passed on to start.ps1, which then accepts the SQL Server license terms
+    without asking (needed on SQL Server when no terminal is attached). Not saved to any file.
 
 .PARAMETER Help
     Show this help and exit.
@@ -41,11 +50,15 @@
 
 .EXAMPLE
     ./reset.ps1 -Force -Start
+
+.EXAMPLE
+    ./reset.ps1 -Force -Start -AcceptSqlServerEula
 #>
 [CmdletBinding()]
 param(
     [switch] $Force,
     [switch] $Start,
+    [switch] $AcceptSqlServerEula,
     [switch] $Help
 )
 
@@ -59,6 +72,12 @@ if ($Help) {
 
 . (Join-Path $PSScriptRoot 'scripts/lib.ps1')
 
+# Acceptance belongs to a start; a reset alone never involves the license.
+if ($AcceptSqlServerEula -and -not $Start) {
+    Stop-KitWithError ('-AcceptSqlServerEula applies only with -Start (it is passed on to start.ps1). ' +
+        'Nothing was changed.')
+}
+
 Assert-KitDockerRunning
 Assert-KitComposeAvailable
 # Compose needs every .env variable even to tear down, so create a missing .env (e.g. one just deleted
@@ -66,8 +85,25 @@ Assert-KitComposeAvailable
 Initialize-KitEnvFile
 
 # The project, resolved once from Compose's model (DMS-1740 decision 9) and used for the
-# confirmation, `down` and the volume removal alike, so the name shown is the project deleted.
-$project = (Get-KitComposeModel).Project
+# confirmation, `down` and the volume removal alike, so the name shown is the project deleted. The
+# engine from the same model is the one the -Start run of start.ps1 will resolve.
+$model = Get-KitComposeModel
+$project = $model.Project
+
+# With -Start on SQL Server, what start would refuse is refused here, before anything is deleted:
+# start's own checks of the SQL Server settings, and its license gate when no terminal can answer it
+# (the same [Console]::IsInputRedirected test Confirm-KitSqlServerLicense makes). With a terminal,
+# start asks.
+if ($Start -and $model.Engine -ceq 'mssql') {
+    Write-KitLog '-Start on SQL Server: checking what start.ps1 needs before deleting anything.'
+    Assert-KitSqlServerRequired -Model $model
+    if (-not $AcceptSqlServerEula -and [Console]::IsInputRedirected) {
+        Stop-KitWithError ('-Start would run start.ps1 on SQL Server, which needs you to accept the SQL ' +
+            'Server license terms, and there is no terminal to ask. Read them at ' +
+            "$script:KitSqlServerLicenseUrl and re-run with -Start -AcceptSqlServerEula to accept. " +
+            'Nothing was changed.')
+    }
+}
 
 if (-not $Force) {
     $isInteractive = [Environment]::UserInteractive -and -not ([Console]::IsInputRedirected)
@@ -115,6 +151,6 @@ Write-KitLog 'Reset complete. .env and the TLS certificate were kept.'
 if ($Start) {
     Write-KitLog ''
     Write-KitLog 'Starting the stack again (-Start)...'
-    & (Join-Path $KitDir 'start.ps1')
+    & (Join-Path $KitDir 'start.ps1') -AcceptSqlServerEula:$AcceptSqlServerEula
     exit $LASTEXITCODE
 }

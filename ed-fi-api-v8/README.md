@@ -705,6 +705,8 @@ delete those directories yourself if you want logs and saved credentials gone to
   `.env` and the TLS certificate are kept. Without `--force`/`-Force`, it prompts for confirmation
   and shows exactly what will be removed first; answering anything but `yes`, or running it with no
   terminal attached, changes nothing. Add `--start`/`-Start` to bring the kit back up immediately afterward.
+  On SQL Server with no terminal attached, also add `--accept-sql-server-eula`/`-AcceptSqlServerEula`,
+  which reset passes on to start; without it, reset stops before deleting anything.
 - **Switching `DATABASE_TEMPLATE`:** only takes effect on a database that hasn't been initialized
   yet. Changing it in `.env` (or via `./start.sh --template populated`) against an already-initialized
   database does not reload anything -- the template loader detects the mismatch and leaves the

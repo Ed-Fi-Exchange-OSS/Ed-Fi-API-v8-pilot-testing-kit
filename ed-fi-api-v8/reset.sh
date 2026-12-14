@@ -20,7 +20,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 usage() {
     cat <<'EOF'
-Usage: ./reset.sh [--force] [--start] [--help]
+Usage: ./reset.sh [--force] [--start [--accept-sql-server-eula]] [--help]
 
 DESTRUCTIVE. Removes every persisted volume of the kit's Compose project -- the database of either
 engine (PostgreSQL's and SQL Server's), the ApiSchema volume, the Data Standard download cache, and
@@ -35,20 +35,30 @@ docker volume rm for any database or pgAdmin volume of that project still left (
 Options:
   --force   Skip the interactive confirmation (for scripts and CI).
   --start   After resetting, run ./start.sh.
+  --accept-sql-server-eula
+            With --start only: passed on to ./start.sh, which then accepts the SQL Server license
+            terms without asking (needed on SQL Server when no terminal is attached). Not saved.
   --help    Show this help and exit.
 
 Without --force, this prompts for confirmation and shows exactly what will be removed. Answering
 anything other than "yes" -- or running without --force with no terminal attached to ask --
 changes nothing and exits non-zero.
+
+With --start on SQL Server (DATABASE_ENGINE=mssql), it first runs the checks ./start.sh would make
+on the SQL Server settings (MSSQL_BASE_IMAGE, MSSQL_SA_PASSWORD), and, with no terminal attached and
+no --accept-sql-server-eula, stops: either way, before anything is deleted, so a reset never leaves
+a start it can already tell would fail. Without --start, none of that applies.
 EOF
 }
 
 force=false
 start_after=false
+accept_eula=false
 for arg in "$@"; do
     case "$arg" in
         --force | -Force) force=true ;;
         --start) start_after=true ;;
+        --accept-sql-server-eula) accept_eula=true ;;
         --help | -h)
             usage
             exit 0
@@ -59,6 +69,11 @@ for arg in "$@"; do
             ;;
     esac
 done
+# Acceptance belongs to a start; a reset alone never involves the license.
+if [ "$accept_eula" = true ] && [ "$start_after" != true ]; then
+    kit_die "--accept-sql-server-eula applies only with --start (it is passed on to ./start.sh)." \
+        "Nothing was changed."
+fi
 
 kit_require_docker
 kit_require_compose
@@ -67,9 +82,24 @@ kit_require_compose
 kit_ensure_env
 
 # The project, resolved once from Compose's model (DMS-1740 decision 9) and used for the
-# confirmation, `down` and the volume removal alike, so the name shown is the project deleted.
+# confirmation, `down` and the volume removal alike, so the name shown is the project deleted. The
+# engine from the same model is the one the --start run of ./start.sh will resolve.
 kit_compose_model
 project="$KIT_MODEL_PROJECT"
+
+# With --start on SQL Server, what start would refuse is refused here, before anything is deleted:
+# start's own checks of the SQL Server settings, and its license gate when no terminal can answer it
+# (the same [ -t 0 ] test kit_accept_sql_server_license makes). With a terminal, start asks.
+if [ "$start_after" = true ] && [ "$KIT_MODEL_ENGINE" = mssql ]; then
+    kit_log "--start on SQL Server: checking what ./start.sh needs before deleting anything."
+    kit_check_mssql_required
+    if [ "$accept_eula" != true ] && [ ! -t 0 ]; then
+        kit_die "--start would run ./start.sh on SQL Server, which needs you to accept the SQL Server" \
+            "license terms, and there is no terminal to ask. Read them at" \
+            "$KIT_SQL_SERVER_LICENSE_URL and re-run with --start --accept-sql-server-eula to accept." \
+            "Nothing was changed."
+    fi
+fi
 
 if [ "$force" != true ]; then
     if [ ! -t 0 ]; then
@@ -112,5 +142,8 @@ kit_log "Reset complete. .env and the TLS certificate were kept."
 if [ "$start_after" = true ]; then
     kit_log ""
     kit_log "Starting the stack again (--start)..."
+    if [ "$accept_eula" = true ]; then
+        exec "$SCRIPT_DIR/start.sh" --accept-sql-server-eula
+    fi
     exec "$SCRIPT_DIR/start.sh"
 fi
