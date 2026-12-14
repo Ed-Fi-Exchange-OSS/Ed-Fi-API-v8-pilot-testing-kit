@@ -18,6 +18,11 @@
 #   - pull_policy: never on the others, because the tag isn't published: without it, a first `up`
 #     tries to pull it before init-identity's build exists.
 # To rebuild the image alone: `docker compose build init-identity` (or `docker compose build`).
+#
+# Each engine's database password is optional here (no :?), because these services run on either
+# engine and only that engine's adapter (init/db-<engine>.sh) uses it. The engine that is selected
+# still requires its own: compose.db-postgresql.yml refuses an empty POSTGRES_PASSWORD, start checks
+# MSSQL_SA_PASSWORD, and each adapter checks its password again.
 
 x-tools-image: &tools-image
   # One tag per engine: the SQL Server variant adds sqlcmd, so the two must not overwrite each other
@@ -70,7 +75,7 @@ services:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://localhost}
       DMS_PATH_BASE: ${DMS_PATH_BASE:-api}
       CONFIGURATION_SERVICE_PATH_BASE: ${CONFIGURATION_SERVICE_PATH_BASE:-config}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
       DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
@@ -95,7 +100,7 @@ services:
     command: ["sh", "/init/identity.sh"]
     environment:
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
       MSSQL_DB_NAME: ${MSSQL_DB_NAME:-edfi_datamanagementservice}
@@ -140,7 +145,7 @@ services:
       CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET: ${CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET:?CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET must be set in .env}
       # Direct, without the NGINX path base; /connect/token answers here.
       CONFIG_BASE_URL: http://config:8081
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
       DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
@@ -160,7 +165,7 @@ services:
     <<: *tools-image
     command: ["sh", "/init/provision-schema.sh"]
     environment:
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
       DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
@@ -215,7 +220,7 @@ services:
       DMS_BASE_URL: http://dms:8080/${DMS_PATH_BASE:-api}
       CONFIG_BASE_URL: http://config:8081
       CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET: ${CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET:?CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET must be set in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
       DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
