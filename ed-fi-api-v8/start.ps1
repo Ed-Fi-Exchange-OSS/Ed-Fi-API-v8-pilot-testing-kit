@@ -68,11 +68,13 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('postgresql', 'mssql', IgnoreCase = $false)]
-    [string] $DatabaseEngine,
-
+    # Template stays first: PowerShell binds an unnamed argument by declaration order, and before
+    # -DatabaseEngine existed `./start.ps1 populated` selected the template.
     [ValidateSet('minimal', 'populated', IgnoreCase = $false)]
     [string] $Template,
+
+    [ValidateSet('postgresql', 'mssql', IgnoreCase = $false)]
+    [string] $DatabaseEngine,
 
     [switch] $AcceptSqlServerEula,
 
