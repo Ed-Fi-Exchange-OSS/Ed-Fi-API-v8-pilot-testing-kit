@@ -223,8 +223,11 @@ kit_env_check_settable() {
 }
 
 # kit_env_set <NAME> <VALUE> -- rewrites the single NAME= line in place (preserving every other line
-# untouched, including any '=' inside other values) or appends NAME=VALUE if absent; refuses
-# (kit_die, before writing) wherever _kit_env_problem finds the line to change ambiguous.
+# untouched, including any '=' inside other values) or appends NAME=VALUE on a line of its own if
+# absent; refuses (kit_die, before writing) wherever _kit_env_problem finds the line to change
+# ambiguous. A .env edited by hand may lack its final newline: the append then ends that last line
+# first, so NAME=VALUE isn't glued onto its value (or into a trailing comment), as Set-KitEnvValue in
+# lib.ps1 does by rewriting line by line.
 kit_env_set() {
     _kes_name="$1"
     _kes_value="$2"
@@ -239,6 +242,10 @@ kit_env_set() {
         ' "$_kes_file" >"$_kes_tmp"
     else
         cat "$_kes_file" >"$_kes_tmp"
+        # $(...) drops a trailing newline, so this is non-empty only if the last byte isn't one.
+        if [ -s "$_kes_file" ] && [ -n "$(tail -c 1 "$_kes_file")" ]; then
+            printf '\n' >>"$_kes_tmp"
+        fi
         printf '%s=%s\n' "$_kes_name" "$_kes_value" >>"$_kes_tmp"
     fi
     mv "$_kes_tmp" "$_kes_file"
