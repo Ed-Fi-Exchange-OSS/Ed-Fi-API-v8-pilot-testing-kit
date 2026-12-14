@@ -33,15 +33,16 @@
 #   kit_compose_model [NAME=value...]
 #                                     read Compose's resolved model (with the given per-call values)
 #                                     into KIT_MODEL_PROJECT, KIT_MODEL_ENGINE, KIT_MODEL_TEMPLATE,
-#                                     KIT_MODEL_DB_PORT, KIT_MODEL_MSSQL_BASE_IMAGE_SET and
-#                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET; kit_die on an invalid field
+#                                     KIT_MODEL_DB_PORT, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
+#                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET and
+#                                     KIT_MODEL_MSSQL_SA_PASSWORD_OK; kit_die on an invalid field
 #   kit_check_exported_options <engine-option> <template-option>
 #                                     kit_die on an exported empty DATABASE_ENGINE, or an option whose
 #                                     variable is exported with a different value
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
 #   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE or MSSQL_SA_PASSWORD
-#                                     is empty
+#                                     is empty, or MSSQL_SA_PASSWORD can't go into a connection string
 #   kit_accept_sql_server_license <option-given:true|false>
 #                                     show the license link and ask; kit_die unless accepted
 #   kit_remove_engine_volumes <project>
@@ -372,22 +373,74 @@ kit_generate_secret() {
 
 KIT_SQL_SERVER_LICENSE_URL='https://go.microsoft.com/fwlink/?linkid=857698'
 
-# _kit_model_field <yaml> <service|-> <indent> <key> -- the value of <key> at exactly <indent>
+# _kit_model_field <yaml> <service|-> <indent> <key> [raw] -- the value of <key> at exactly <indent>
 # spaces inside <service>'s block of `docker compose config` YAML ("-" for the top level), with one
-# pair of surrounding quotes removed. Anchored on the indentation, so a line inside a multiline
-# value (indented deeper) never matches.
+# pair of surrounding quotes removed ("raw": as Compose wrote it, quotes and escapes included).
+# Anchored on the indentation, so a line inside a multiline value (indented deeper) never matches.
+# Compose folds a long value containing spaces onto deeper-indented lines; those are joined back
+# with single spaces, as YAML reads them. A block scalar (a value with a line break) is returned as
+# written, starting with its | or > indicator. YAML escapes are never decoded.
 _kit_model_field() {
-    printf '%s\n' "$1" | awk -v svc="$2" -v pfx="$(printf '%*s' "$3" '')$4: " '
+    printf '%s\n' "$1" | awk -v svc="$2" -v pfx="$(printf '%*s' "$3" '')$4: " \
+        -v more="$(printf '%*s' "$(($3 + 1))" '')" -v raw="${5:-}" '
         BEGIN { insvc = (svc == "-") }
+        found {
+            if (index($0, more) != 1) exit
+            line = $0
+            sub(/^ +/, "", line)
+            v = v " " line
+            next
+        }
         svc != "-" && /^  [^ ]/ { insvc = ($0 == "  " svc ":") }
         svc != "-" && /^[^ ]/ { insvc = 0 }
         insvc && index($0, pfx) == 1 {
             v = substr($0, length(pfx) + 1)
-            if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+            found = 1
+        }
+        END {
+            if (!found) exit
+            if (raw == "" && (v ~ /^".*"$/ || v ~ /^\047.*\047$/)) v = substr(v, 2, length(v) - 2)
             print v
-            exit
         }
     '
+}
+
+# _kit_mssql_password_usable <yaml-scalar> -- succeeds if the value, given as `docker compose config`
+# wrote it (_kit_model_field ... raw), can go unquoted into the kit's SQL Server connection strings
+# (compose.db-mssql.env, init/db-mssql.sh). Microsoft.Data.SqlClient can't parse a value with ';' in
+# it, a leading or trailing quote, a leading '=' (read as an escaped '=' in the key), or some control
+# characters, and it trims leading and trailing spaces. So, identically in lib.ps1's
+# Test-KitMssqlPasswordUsable: no semicolon, single or double quote, or ASCII control character
+# (0x00-0x1F, 0x7F) anywhere, no leading '=', and no leading or trailing space.
+# The rule is all ASCII, so neither YAML's quoting here nor PowerShell's decoding of Compose's output
+# (which follows the console code page) can change the answer:
+#   - a quote is refused anywhere, and YAML's escaped forms ('' and \") hold one only when the value
+#     does;
+#   - Compose writes an ASCII control character only as an escape in a double-quoted scalar (\t, \r,
+#     \e, \x7f, ...), or a line feed as a block scalar (| or >). In a double-quoted scalar, escaped
+#     backslashes (\\) and the escapes of non-ASCII characters (\x80-\xff, \uXXXX, \UXXXXXXXX, \N,
+#     \_, \L, \P) are removed, and any escape left is refused; every block scalar is refused.
+#     Compose also double-quotes values that would read as another YAML type, such as "12345678";
+#     those carry no escape and are checked as they are.
+_kit_mssql_password_usable() {
+    local v="$1" h='[0123456789abcdefABCDEF]'
+    case "$v" in
+        '|'* | '>'*) return 1 ;;
+        \"*\")
+            v="${v:1:${#v}-2}"
+            v="${v//\\\\/}"
+            v="${v//\\x[89abcdefABCDEF]$h/}"
+            v="${v//\\u$h$h$h$h/}"
+            v="${v//\\U$h$h$h$h$h$h$h$h/}"
+            v="${v//\\[N_LP]/}"
+            case "$v" in *\\*) return 1 ;; esac
+            ;;
+        \'*\') v="${v:1:${#v}-2}" ;;
+    esac
+    case "$v" in
+        *\;* | *\'* | *\"* | =* | ' '* | *' ') return 1 ;;
+    esac
+    return 0
 }
 
 # kit_compose_model [NAME=value | -NAME ...] -- reads Compose's resolved model, from KIT_DIR, in
@@ -399,6 +452,9 @@ _kit_model_field() {
 #   KIT_MODEL_DB_PORT                the db service's published host port
 #   KIT_MODEL_MSSQL_BASE_IMAGE_SET   true/false: db's MSSQL_BASE_IMAGE build arg is non-empty
 #   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
+#   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD can go into a SQL Server
+#                                    connection string (_kit_mssql_password_usable); the value itself
+#                                    is never kept
 # With no .env yet, it reads .env.example instead (--env-file is honored only when ./.env is
 # missing). Every field is validated on every read; anything else is fatal, naming the setting.
 # The model holds secrets: it stays in a local variable, never logged or written to a file.
@@ -442,6 +498,9 @@ kit_compose_model() {
     [ -n "$(_kit_model_field "$model" db 8 MSSQL_BASE_IMAGE)" ] && KIT_MODEL_MSSQL_BASE_IMAGE_SET=true
     KIT_MODEL_MSSQL_SA_PASSWORD_SET=false
     [ -n "$(_kit_model_field "$model" db 6 MSSQL_SA_PASSWORD)" ] && KIT_MODEL_MSSQL_SA_PASSWORD_SET=true
+    KIT_MODEL_MSSQL_SA_PASSWORD_OK=true
+    _kit_mssql_password_usable "$(_kit_model_field "$model" db 6 MSSQL_SA_PASSWORD raw)" ||
+        KIT_MODEL_MSSQL_SA_PASSWORD_OK=false
     model=""
 
     [[ "$KIT_MODEL_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
@@ -521,6 +580,12 @@ kit_check_mssql_required() {
     [ "$KIT_MODEL_MSSQL_SA_PASSWORD_SET" = true ] ||
         kit_die "MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from three of" \
             "uppercase, lowercase, digits and symbols). Nothing was started."
+    [ "$KIT_MODEL_MSSQL_SA_PASSWORD_OK" = true ] ||
+        kit_die "MSSQL_SA_PASSWORD can't be used: the kit puts it into SQL Server connection strings," \
+            "so it must not contain a semicolon, a quote or a control character, start with '=', or" \
+            "start or end with a space. Choose another value in .env. If SQL Server has already" \
+            "initialized its database with the old value, also run ./reset.sh, which deletes the" \
+            "kit's data. Nothing was started."
 }
 
 # kit_accept_sql_server_license <option-given:true|false> -- DMS-1740 decision 11: every SQL Server

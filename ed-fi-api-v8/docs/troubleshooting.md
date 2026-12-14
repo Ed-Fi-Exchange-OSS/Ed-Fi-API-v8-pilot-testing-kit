@@ -130,7 +130,12 @@ These apply only with `DATABASE_ENGINE=mssql`; see
 - **`start` says `MSSQL_BASE_IMAGE is empty` or `MSSQL_SA_PASSWORD is empty`.** Your `.env` predates
   the SQL Server option. Copy the SQL Server section from `.env.example` into `.env`, and set your
   own `MSSQL_SA_PASSWORD`: at least 8 characters, from three of uppercase, lowercase, digits, and
-  symbols.
+  symbols, within the limits in the next item.
+- **`start` says `MSSQL_SA_PASSWORD can't be used`.** The kit puts the `sa` password into SQL Server
+  connection strings, which can't carry a semicolon, a quote, or a control character, a leading
+  `=`, or a leading or trailing space. Choose a value without them in `.env`. If SQL Server has
+  already initialized its database with the old value, also run `./reset.sh`, which deletes the
+  kit's data (SQL Server keeps the password it was first given).
 - **`start` says the project `already holds a PostgreSQL database` (or `a SQL Server database`).**
   You selected one engine while the other engine's database still exists. Switching engines needs a
   reset, which deletes all of the kit's data: run `./reset.sh`, then start with the engine you want.
@@ -272,8 +277,9 @@ all of the kit's data:
 - **Using SQL Server.** Reset, then either delete `.env` and run `./start.sh --database-engine mssql`
   (PowerShell: `.\start.ps1 -DatabaseEngine mssql`) for a fresh `.env` with every new setting, or keep
   your `.env` and first copy into it the SQL Server section and the `SQLCMD_VERSION` and
-  `SQLCMD_SHA256` lines from `.env.example`, with your own `MSSQL_SA_PASSWORD`. Without them, start
-  (or the tools image build) stops and names what's missing.
+  `SQLCMD_SHA256` lines from `.env.example`, with your own `MSSQL_SA_PASSWORD` (see
+  [SQL Server](#sql-server) for the characters it can't contain). Without them, start (or the tools
+  image build) stops and names what's missing.
 
 ## Upgrading from 8.1.0-beta1
 

@@ -38,14 +38,15 @@ Public API (everything else here is a private helper, prefixed with an underscor
     New-KitBase64Key [-Bytes N]          base64 of N (default 32) cryptographically random bytes
     Get-KitComposeModel [-Values H]      read Compose's resolved model (with the per-call values in
                                           hashtable H) into an object with Project, Engine, Template,
-                                          DbPort, MssqlBaseImageSet and MssqlSaPasswordSet; fatal on
-                                          an invalid field
+                                          DbPort, MssqlBaseImageSet, MssqlSaPasswordSet and
+                                          MssqlSaPasswordOk; fatal on an invalid field
     Assert-KitSessionOption -Engine E -Template T
                                           fatal on an exported empty DATABASE_ENGINE, or an option
                                           whose variable is exported with a different value
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
-    Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE or MSSQL_SA_PASSWORD is empty
+    Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE or MSSQL_SA_PASSWORD is empty,
+                                          or MSSQL_SA_PASSWORD can't go into a connection string
     Confirm-KitSqlServerLicense [-Accepted]
                                           show the license link and ask; fatal unless accepted
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
@@ -500,6 +501,8 @@ function Get-KitMapValue {
 #   DbPort               the db service's published host port
 #   MssqlBaseImageSet    db's MSSQL_BASE_IMAGE build arg is non-empty
 #   MssqlSaPasswordSet   db's MSSQL_SA_PASSWORD is non-empty
+#   MssqlSaPasswordOk    db's MSSQL_SA_PASSWORD can go into a SQL Server connection string
+#                        (Test-KitMssqlPasswordUsable); the value itself is never kept
 # With no .env yet, it reads .env.example instead (--env-file is honored only when ./.env is
 # missing). Every field is validated on every read; anything else is fatal, naming the setting.
 # The model holds secrets: it stays in a local variable, never logged or written to a file.
@@ -538,14 +541,17 @@ function Get-KitComposeModel {
         exit 1
     }
 
+    $saPassword = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD')
     $result = [pscustomobject]@{
         Project            = Get-KitMapValue $model @('name')
         Engine             = Get-KitMapValue $model @('services', 'config', 'environment', 'AppSettings__Datastore')
         Template           = Get-KitMapValue $model @('services', 'init-template', 'environment', 'DATABASE_TEMPLATE')
         DbPort             = Get-KitMapValue $model @('services', 'db', 'ports', '0', 'published')
         MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
-        MssqlSaPasswordSet = [bool](Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD'))
+        MssqlSaPasswordSet = [bool]$saPassword
+        MssqlSaPasswordOk  = Test-KitMssqlPasswordUsable -Value $saPassword
     }
+    $saPassword = $null
     $model = $null
 
     if ($result.Project -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
@@ -629,6 +635,33 @@ function Assert-KitSqlServerRequired {
         Stop-KitWithError ('MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from ' +
             'three of uppercase, lowercase, digits and symbols). Nothing was started.')
     }
+    if (-not $Model.MssqlSaPasswordOk) {
+        Stop-KitWithError ("MSSQL_SA_PASSWORD can't be used: the kit puts it into SQL Server connection " +
+            "strings, so it must not contain a semicolon, a quote or a control character, start with '=', " +
+            'or start or end with a space. Choose another value in .env. If SQL Server has already ' +
+            "initialized its database with the old value, also run ./reset.ps1, which deletes the kit's " +
+            'data. Nothing was started.')
+    }
+}
+
+# Test-KitMssqlPasswordUsable -Value V -- true if V can go unquoted into the kit's SQL Server
+# connection strings (compose.db-mssql.env, init/db-mssql.sh). Microsoft.Data.SqlClient can't parse a
+# value with ';' in it, a leading or trailing quote, a leading '=' (read as an escaped '=' in the
+# key), or some control characters, and it trims leading and trailing spaces. So, identically in
+# lib.sh's _kit_mssql_password_usable: no semicolon, single or double quote, or ASCII control
+# character (0x00-0x1F, 0x7F) anywhere, no leading '=', and no leading or trailing space. The rule is
+# all ASCII on purpose: Get-KitComposeModel decodes Compose's UTF-8 output with the console code page
+# (437 on a default Windows console), which garbles only non-ASCII characters, and lib.sh checks the
+# value as YAML without decoding it (a quote is refused anywhere so YAML's quoting can't matter).
+function Test-KitMssqlPasswordUsable {
+    param([AllowEmptyString()][string] $Value)
+    if ($Value -cmatch '[;''"\x00-\x1F\x7F]') { return $false }
+    $ordinal = [StringComparison]::Ordinal
+    if ($Value.StartsWith('=', $ordinal) -or $Value.StartsWith(' ', $ordinal) -or
+        $Value.EndsWith(' ', $ordinal)) {
+        return $false
+    }
+    return $true
 }
 
 # Confirm-KitSqlServerLicense [-Accepted] -- DMS-1740 decision 11: every SQL Server start asks; the
