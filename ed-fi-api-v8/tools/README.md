@@ -10,6 +10,11 @@ runs both engines never mixes them up. The SQL Server variant adds `sqlcmd`; the
 downloads nothing for SQL Server. Switching engines rebuilds the image through `start`'s
 `up --build`.
 
+Only `init-identity` builds the image; the other init services and `tools` use the same tag with
+`pull_policy: never`. Compose labels each image with the service that built it, so when every service
+built the shared tag, each rerun of `start` moved it to another build and recreated the init
+containers.
+
 ## What's inside
 
 | Path / command | What it is |
@@ -160,7 +165,8 @@ The feed also carries BulkLoadClient `7.3.20185` (newer). It is not used, becaus
    ```
 
    Keep the SDK and runtime images on the same .NET runtime patch level.
-5. Rebuild with `docker compose build tools` and confirm the build-time smoke check passes. It
+5. Rebuild with `docker compose build init-identity` (the one service that builds this image; see
+   the header of `compose.init.yml`) and confirm the build-time smoke check passes. It
    builds the variant `DATABASE_ENGINE` selects in `.env`; bump `SQLCMD_VERSION` and `SQLCMD_SHA256`
    together (`curl -fsSL <release-archive-url> | sha256sum`) and check them with a SQL Server build.
 

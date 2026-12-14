@@ -6,13 +6,26 @@
 # The locally built tools image, the one-shot initialization services that use it, and the `tools`
 # service that runs participant scripts on demand.
 #
-# Every service that uses the tools image merges x-tools-image, which carries both image: and build:.
-# `tools` is profile-gated, and a plain `up` doesn't build profile-gated services, so without the
-# shared build: section init-identity would try to pull edfi-pilot-tools:local-*, which isn't published.
+# The tools image is built by exactly one service, init-identity (x-tools-build). Every other service
+# that uses it merges x-tools-image: the same image: tag, never built or pulled by that service.
+#   - One builder, because Compose labels each image it builds with the building service's name. When
+#     several services built this one tag, their builds differed in that label, the last to finish
+#     took the tag, and a rerun of start that finished in another order recreated every init-*
+#     container.
+#   - init-identity, because `tools` is profile-gated and a plain `up` doesn't build profile-gated
+#     services; start always runs init-identity, so `up --build` always refreshes the tag that `tools`
+#     (`docker compose run tools ...`) then uses.
+#   - pull_policy: never on the others, because the tag isn't published: without it, a first `up`
+#     tries to pull it before init-identity's build exists.
+# To rebuild the image alone: `docker compose build init-identity` (or `docker compose build`).
 
 x-tools-image: &tools-image
   # One tag per engine: the SQL Server variant adds sqlcmd, so the two must not overwrite each other
   # on a daemon that runs both.
+  image: edfi-pilot-tools:local-${DATABASE_ENGINE:-postgresql}
+  pull_policy: never
+
+x-tools-build: &tools-build
   image: edfi-pilot-tools:local-${DATABASE_ENGINE:-postgresql}
   build:
     context: ./tools
@@ -77,7 +90,7 @@ services:
   # Seeds the OpenIddict signing key and the CS system clients, then requests a token to prove them.
   # CS creates its own tables, so this runs after CS is healthy. See init/identity.sh.
   init-identity:
-    <<: *tools-image
+    <<: *tools-build
     command: ["sh", "/init/identity.sh"]
     environment:
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
