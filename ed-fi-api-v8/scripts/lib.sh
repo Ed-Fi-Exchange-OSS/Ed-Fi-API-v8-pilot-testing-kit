@@ -50,6 +50,8 @@
 #                                     <project> left after `down -v`
 #   kit_check_db_volume <project>    kit_die, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
 #                                     before 18 or the db-data volume still holds a pre-18 cluster
+#   (kit_check_engine_volumes, kit_remove_engine_volumes, kit_check_db_volume and kit_ensure_env
+#   also kit_die if Docker can't list the project's volumes: none of them reads that as "none".)
 #   kit_ensure_env                   create .env from .env.example with generated secrets if it
 #                                     doesn't exist; otherwise warn
 #                                     (by name) about any variable in .env.example that .env is
@@ -551,12 +553,27 @@ kit_check_exported_options() {
     fi
 }
 
-# _kit_project_volume <project> <volume> -- the name of <project>'s <volume> volume if it exists,
-# matched by both Compose labels (the name alone could belong to another project).
+# _kit_volume_list_failed <project> [volume] -- kit_die: `docker volume ls` failed for <project>. An
+# empty listing must mean "no such volume", never "couldn't look": every caller guards something
+# (an engine switch, reset's cleanup, the PostgreSQL 18 check, a fresh .env over existing data).
+# The wording is the same as Stop-KitVolumeListError in lib.ps1. It claims nothing about changes,
+# because in reset it runs after `down -v`.
+_kit_volume_list_failed() {
+    local what="the Docker volumes of Compose project '$1'"
+    [ -z "${2:-}" ] || what="$what (looking for its $2 volume)"
+    kit_die "Could not list $what. Check that Docker is running, then try again."
+}
+
+# _kit_project_volume <project> <volume> -- sets KIT_PROJECT_VOLUME to the name of <project>'s
+# <volume> volume, or to '' if there is none, matched by both Compose labels (the name alone could
+# belong to another project). A failed listing is fatal (_kit_volume_list_failed). Call it directly,
+# never inside $(...), where kit_die would end only the subshell.
 _kit_project_volume() {
-    docker volume ls -q \
+    local out
+    out=$(docker volume ls -q \
         --filter "label=com.docker.compose.project=$1" \
-        --filter "label=com.docker.compose.volume=$2" 2>/dev/null | head -n1
+        --filter "label=com.docker.compose.volume=$2" 2>/dev/null) || _kit_volume_list_failed "$1" "$2"
+    KIT_PROJECT_VOLUME=${out%%$'\n'*}
 }
 
 # kit_check_engine_volumes <project> <engine> [start-hint] -- DMS-1740 decision 10: a database
@@ -571,7 +588,8 @@ kit_check_engine_volumes() {
         other=mssql-data
         other_label="SQL Server"
     fi
-    found=$(_kit_project_volume "$project" "$other")
+    _kit_project_volume "$project" "$other"
+    found="$KIT_PROJECT_VOLUME"
     [ -n "$found" ] || return 0
     kit_die "DATABASE_ENGINE selects $engine, but project '$project' already holds a $other_label" \
         "database (volume $found). Switching engines needs a reset, which DELETES that data: run" \
@@ -622,7 +640,8 @@ kit_accept_sql_server_license() {
 kit_remove_engine_volumes() {
     local project="$1" vol found
     for vol in db-data mssql-data pgadmin-data; do
-        found=$(_kit_project_volume "$project" "$vol")
+        _kit_project_volume "$project" "$vol"
+        found="$KIT_PROJECT_VOLUME"
         [ -n "$found" ] || continue
         docker volume rm "$found" >/dev/null || kit_die "could not remove volume $found"
         kit_log "Removed volume $found"
@@ -633,10 +652,12 @@ kit_remove_engine_volumes() {
 # start.sh building blocks (reusable by any future wrapper)
 # ----------------------------------------------------------------------------------------------
 
-# _kit_existing_volumes <project> -- names of <project>'s Docker volumes, one per line, found by the
-# Compose project label (the same set reset.sh deletes).
+# _kit_existing_volumes <project> -- sets KIT_EXISTING_VOLUMES to the names of <project>'s Docker
+# volumes, one per line ('' if none), found by the Compose project label (the same set reset.sh
+# deletes). A failed listing is fatal (_kit_volume_list_failed); call it directly, never in $(...).
 _kit_existing_volumes() {
-    docker volume ls -q --filter "label=com.docker.compose.project=$1" 2>/dev/null
+    KIT_EXISTING_VOLUMES=$(docker volume ls -q --filter "label=com.docker.compose.project=$1" 2>/dev/null) ||
+        _kit_volume_list_failed "$1"
 }
 
 # kit_check_db_volume -- PostgreSQL 18 images keep the cluster in /var/lib/postgresql/<major>/docker
@@ -656,7 +677,8 @@ kit_check_db_volume() {
             "like a beta1 .env, which also pins a beta1 DMS_IMAGE. Delete .env and run ./reset.sh --force, then" \
             "see 'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed."
     fi
-    volume=$(_kit_project_volume "$project" db-data)
+    _kit_project_volume "$project" db-data
+    volume="$KIT_PROJECT_VOLUME"
     [ -n "$volume" ] || return 0
     pg_version=$(docker run --rm --entrypoint sh -v "$volume:/pgdata:ro" "$image" \
         -c 'cat /pgdata/PG_VERSION 2>/dev/null; exit 0' 2>/dev/null) ||
@@ -698,7 +720,8 @@ kit_ensure_env() {
         # kit_compose_model reads .env.example under this shell's environment, so Compose applies its
         # own precedence and normalization (an exported KIT_PROJECT_NAME=PilotA is project pilota).
         kit_compose_model
-        volumes=$(_kit_existing_volumes "$KIT_MODEL_PROJECT" | tr '\n' ' ')
+        _kit_existing_volumes "$KIT_MODEL_PROJECT"
+        volumes=$(printf '%s' "$KIT_EXISTING_VOLUMES" | tr '\n' ' ')
         if [ -n "$volumes" ]; then
             kit_die ".env is missing, but this kit's Docker volumes already exist: ${volumes% }." \
                 "Freshly generated secrets would not match the existing database and encrypted CS" \

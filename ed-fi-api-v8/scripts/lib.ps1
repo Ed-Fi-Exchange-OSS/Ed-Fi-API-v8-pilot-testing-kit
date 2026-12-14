@@ -53,6 +53,9 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           left after `down -v`
     Assert-KitDatabaseVolume -Project P  error, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
                                           before 18 or the db-data volume still holds a pre-18 cluster
+    (Assert-KitEngineVolume, Remove-KitEngineVolume, Assert-KitDatabaseVolume and
+    Initialize-KitEnvFile are also fatal if Docker can't list the project's volumes: none of them
+    reads that as "none".)
     Initialize-KitEnvFile                create .env from .env.example with generated secrets if it
                                           doesn't exist; otherwise
                                           warn (by name) about any variable in .env.example that .env
@@ -595,13 +598,28 @@ function Assert-KitSessionOption {
     }
 }
 
+# Stop-KitVolumeListError -Project P [-Volume V] -- fatal: `docker volume ls` failed for P. An empty
+# listing must mean "no such volume", never "couldn't look": every caller guards something (an engine
+# switch, reset's cleanup, the PostgreSQL 18 check, a fresh .env over existing data). The wording is
+# the same as _kit_volume_list_failed in lib.sh. It claims nothing about changes, because in reset it
+# runs after `down -v`.
+function Stop-KitVolumeListError {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only writes to stderr and exits; the Stop- verb triggers this rule but no state is mutated.')]
+    param([Parameter(Mandatory)][string] $Project, [string] $Volume)
+    $what = "the Docker volumes of Compose project '$Project'"
+    if ($Volume) { $what += " (looking for its $Volume volume)" }
+    Stop-KitWithError "Could not list $what. Check that Docker is running, then try again."
+}
+
 # Get-KitProjectVolume -Project P -Volume V -- the name of P's V volume if it exists, matched by both
-# Compose labels (the name alone could belong to another project); '' otherwise.
+# Compose labels (the name alone could belong to another project); '' if it doesn't. A failed listing
+# is fatal (Stop-KitVolumeListError).
 function Get-KitProjectVolume {
     param([Parameter(Mandatory)][string] $Project, [Parameter(Mandatory)][string] $Volume)
     $names = & docker volume ls -q --filter "label=com.docker.compose.project=$Project" `
         --filter "label=com.docker.compose.volume=$Volume" 2>$null
-    if ($LASTEXITCODE -ne 0) { return '' }
+    if ($LASTEXITCODE -ne 0) { Stop-KitVolumeListError -Project $Project -Volume $Volume }
     return "$(@($names | Where-Object { $_ }) | Select-Object -First 1)"
 }
 
@@ -705,11 +723,12 @@ function Remove-KitEngineVolume {
 # ------------------------------------------------------------------------------------------------
 
 # Get-KitExistingVolumes -Project P -- names of P's Docker volumes, found by the Compose project
-# label (the same set reset.ps1 deletes).
+# label (the same set reset.ps1 deletes); none if it has none. A failed listing is fatal
+# (Stop-KitVolumeListError).
 function Get-KitExistingVolumes {
     param([Parameter(Mandatory)][string] $Project)
     $names = & docker volume ls -q --filter "label=com.docker.compose.project=$Project" 2>$null
-    if ($LASTEXITCODE -ne 0) { return @() }
+    if ($LASTEXITCODE -ne 0) { Stop-KitVolumeListError -Project $Project }
     return @($names | Where-Object { $_ })
 }
 
