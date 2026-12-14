@@ -194,10 +194,12 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh --force --start --accept-sql-server-eula   # the same on SQL Server, with no terminal
 ```
 
-On SQL Server, `--start` first makes the checks start would make on the SQL Server settings, and
-with no terminal attached it needs `--accept-sql-server-eula` (PowerShell: `-AcceptSqlServerEula`),
-which it passes on to start. If either is missing, it stops before deleting anything. The option is
-accepted only together with `--start`.
+With `--start`, reset first makes the checks of start that can already tell the start would fail,
+and stops before deleting anything if one does. It refuses a `DATABASE_ENGINE` that is exported (or,
+in PowerShell, set in the session) but empty. On SQL Server it also checks the SQL Server settings,
+and with no terminal attached it needs `--accept-sql-server-eula` (PowerShell:
+`-AcceptSqlServerEula`), which it passes on to start. That option is accepted only together with
+`--start`.
 
 It removes the database volume (PostgreSQL's or SQL Server's), the ApiSchema volume, the Data
 Standard download cache, PGAdmin's data volume, and every file under `.runtime/` except `.gitkeep`

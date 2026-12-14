@@ -44,11 +44,13 @@ Without --force, this prompts for confirmation and shows exactly what will be re
 anything other than "yes" -- or running without --force with no terminal attached to ask --
 changes nothing and exits non-zero.
 
-With --start on SQL Server (DATABASE_ENGINE=mssql), it first runs the checks ./start.sh would make
-on the SQL Server settings (MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256, MSSQL_SA_PASSWORD), and,
-with no terminal attached and no --accept-sql-server-eula, stops: either way, before anything is
-deleted, so a reset never leaves a start it can already tell would fail. Without --start, none of
-that applies.
+With --start, it first makes these checks, which ./start.sh would also make, and stops before
+anything is deleted if one fails, so a reset never leaves a start it can already tell would fail:
+  - DATABASE_ENGINE must not be exported but empty in this shell;
+  - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
+    MSSQL_SA_PASSWORD must be set and the password usable, and with no terminal attached to ask
+    about the SQL Server license, --accept-sql-server-eula is needed.
+Without --start, none of that applies.
 EOF
 }
 
@@ -81,6 +83,13 @@ kit_require_compose
 # Compose needs every .env variable even to tear down, so create a missing .env (e.g. one just deleted
 # to upgrade from beta1) before `down`.
 kit_ensure_env
+
+# With --start, an exported but empty DATABASE_ENGINE makes Compose resolve postgresql whatever .env
+# says, and the ./start.sh run below refuses it: so refuse it here, with start's own check, before
+# anything is deleted.
+if [ "$start_after" = true ]; then
+    kit_check_exported_options "" ""
+fi
 
 # The project, resolved once from Compose's model (DMS-1740 decision 9) and used for the
 # confirmation, `down` and the volume removal alike, so the name shown is the project deleted. The

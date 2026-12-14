@@ -27,11 +27,13 @@
     anything other than "yes" -- or running without -Force with no terminal attached to ask --
     changes nothing and exits non-zero.
 
-    With -Start on SQL Server (DATABASE_ENGINE=mssql), it first runs the checks start.ps1 would make
-    on the SQL Server settings (MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256, MSSQL_SA_PASSWORD),
-    and, with input redirected and no -AcceptSqlServerEula, stops: either way, before anything is
-    deleted, so a reset never leaves a start it can already tell would fail. Without -Start, none of
-    that applies.
+    With -Start, it first makes these checks, which start.ps1 would also make, and stops before
+    anything is deleted if one fails, so a reset never leaves a start it can already tell would fail:
+      - DATABASE_ENGINE must not be set but empty in this session;
+      - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
+        MSSQL_SA_PASSWORD must be set and the password usable, and with input redirected (no one to
+        ask about the SQL Server license), -AcceptSqlServerEula is needed.
+    Without -Start, none of that applies.
 
 .PARAMETER Force
     Skip the interactive confirmation (for scripts and CI).
@@ -84,6 +86,13 @@ Assert-KitComposeAvailable
 # Compose needs every .env variable even to tear down, so create a missing .env (e.g. one just deleted
 # to upgrade from beta1) before `down`.
 Initialize-KitEnvFile
+
+# With -Start, a DATABASE_ENGINE set but empty in this session makes Compose resolve postgresql
+# whatever .env says, and the start.ps1 run below refuses it: so refuse it here, with start's own
+# check, before anything is deleted.
+if ($Start) {
+    Assert-KitSessionOption
+}
 
 # The project, resolved once from Compose's model (DMS-1740 decision 9) and used for the
 # confirmation, `down` and the volume removal alike, so the name shown is the project deleted. The
