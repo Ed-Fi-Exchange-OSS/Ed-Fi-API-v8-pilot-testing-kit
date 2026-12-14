@@ -1080,6 +1080,7 @@ kit_current_template() {
              SELECT TOP 1 template FROM kit.initialization ORDER BY completed_at DESC"' \
             2>/dev/null) || val=""
     else
+        # shellcheck disable=SC2016  # expanded by the shell inside the db container
         val=$(kit_compose -p "$project" exec -T db sh -c \
             'psql -U postgres -d "$POSTGRES_DB" -X -tAc "SELECT template FROM kit.initialization
              ORDER BY completed_at DESC LIMIT 1"' 2>/dev/null) || val=""
