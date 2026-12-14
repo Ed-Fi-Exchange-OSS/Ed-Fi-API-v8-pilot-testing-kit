@@ -3,10 +3,11 @@
 A self-contained [Docker Compose](https://docs.docker.com/compose/) environment for testing a
 client integration -- a system that reads from or writes to an Ed-Fi API -- against
 [Ed-Fi API v8](https://docs.ed-fi.org/reference/ed-fi-api/8/). It brings up the Ed-Fi API, the
-Ed-Fi API Configuration Service (CS; manages API credentials), PostgreSQL, an HTTPS ingress,
-Swagger UI, and PGAdmin, pre-loaded with one of two starting data sets and a baseline set of
-education organizations, so you can get a credentialed, authenticated API call working without
-first learning Ed-Fi API Platform operations.
+Ed-Fi API Configuration Service (CS; manages API credentials), a database (PostgreSQL by default, or
+Microsoft SQL Server if you choose it), an HTTPS ingress, Swagger UI, and, on PostgreSQL, PGAdmin,
+pre-loaded with one of two starting data sets and a baseline set of education organizations, so you
+can get a credentialed, authenticated API call working without first learning Ed-Fi API Platform
+operations.
 
 This document assumes no prior Ed-Fi platform operations experience. Ed-Fi-specific terms are
 defined the first time they're used; the full set of definitions is in the
@@ -22,6 +23,7 @@ defined the first time they're used; the full set of definitions is in the
     - [1. Clone and change into the kit directory](#1-clone-and-change-into-the-kit-directory)
     - [2. (Optional) Review configuration before the first start](#2-optional-review-configuration-before-the-first-start)
     - [3. Start the kit](#3-start-the-kit)
+      - [Use SQL Server instead of PostgreSQL](#use-sql-server-instead-of-postgresql)
     - [4. Create an integration credential](#4-create-an-integration-credential)
     - [5. Run the smoke test](#5-run-the-smoke-test)
     - [6. Make your first authenticated request](#6-make-your-first-authenticated-request)
@@ -62,23 +64,32 @@ defined the first time they're used; the full set of definitions is in the
     variable. (The optional `curl`/`jq` examples later in this document need those tools on your
     `PATH`; `curl` ships with Git Bash, `jq` does not.)
 - **An amd64 machine, ideally.** The kit hasn't been tested on macOS or on arm64 (for example,
-  Apple Silicon Macs). It may work there, but nobody has checked.
+  Apple Silicon Macs). It may work there, but nobody has checked. **The SQL Server option needs an
+  amd64 host**: Microsoft publishes the SQL Server container image for amd64 only.
 - **Internet access for the first build and start.** Docker pulls the container images, and the
   `tools` image build downloads packages from the Ed-Fi Azure Artifacts NuGet feed
   (`pkgs.dev.azure.com`) and Ubuntu's apt repositories. On first start, and again on the first
-  start after a `reset`, the kit downloads the Ed-Fi Data Standard from GitHub. Once the kit is
-  built and started, it makes no outbound calls of its own. The one exception is your browser:
-  Swagger UI loads its files from `unpkg.com`.
+  start after a `reset`, the kit downloads the Ed-Fi Data Standard from GitHub. With
+  [SQL Server](#use-sql-server-instead-of-postgresql) selected, the first build also downloads
+  Microsoft's SQL Server base image from `mcr.microsoft.com` and the `go-sqlcmd` release from GitHub.
+  Once the kit is built and started, it makes no outbound calls of its own. The one exception is
+  your browser: Swagger UI loads its files from `unpkg.com`.
 - **Free host ports**, all configurable in `.env` if they're already taken on your machine (if you
   change `HTTPS_PORT`, change `PUBLIC_ORIGIN` too; see [step 2](#2-optional-review-configuration-before-the-first-start)):
   - `80` (`HTTP_PORT`) -- redirects to HTTPS
   - `443` (`HTTPS_PORT`) -- the kit's HTTPS ingress
   - `5435` (`POSTGRES_PORT`) -- PostgreSQL, bound to `127.0.0.1` only, for host database tools
+  - `1435` (`MSSQL_PORT`) -- SQL Server instead of PostgreSQL, when you select it; also
+    `127.0.0.1` only
 - **Disk space.** A few GB for the pulled and locally built images (NGINX, PostgreSQL, PGAdmin,
   CS, Ed-Fi API, and a `tools` image built from a .NET SDK base image on first start), plus the database
   volume itself: roughly 130 MB total for the **minimal** template, or roughly 700 MB total for the
   **populated** template (measured during kit verification; see
-  [The populated template](#the-populated-template) for the full breakdown).
+  [The populated template](#the-populated-template) for the full breakdown). SQL Server needs about
+  2.2 GB more for its base image and the database image built from it.
+- **Memory for SQL Server.** If you select SQL Server, it is capped at `MSSQL_MEMORY_LIMIT_MB`
+  (default `4096`; SQL Server needs at least `2048`). Docker Desktop (or the WSL 2 VM) needs
+  comfortably more than that, because the other services need memory too.
 - **A TLS certificate.** `./start.sh` (or `.ps1`) generates a local, self-signed one for you under
   `ssl/` automatically if it doesn't already exist. You can also run `ssl/generate-certificate.sh`
   (or `.ps1`) yourself first if you'd rather do it as a separate step.
@@ -139,7 +150,7 @@ cd Ed-Fi-API-v8-pilot-testing-kit/ed-fi-api-v8
 Every setting lives in one file, `.env.example`, with comments. **You can skip this step**:
 `./start.sh`/`.ps1` creates `.env` for you in the next step, with freshly generated local secrets.
 Only do this yourself first if you need to change something before the first start -- for example
-`HTTP_PORT`, `HTTPS_PORT`, `POSTGRES_PORT`, or `DATABASE_TEMPLATE`:
+`HTTP_PORT`, `HTTPS_PORT`, `POSTGRES_PORT`, `DATABASE_TEMPLATE`, or `DATABASE_ENGINE`:
 
 ```bash
 cp .env.example .env
@@ -166,8 +177,9 @@ example `POSTGRES_PASSWORD=LocalDevOnly-Postgres-1!`) until you change them, bec
 `.env` is never modified automatically. Letting `start` create `.env` for you avoids that: it
 replaces `POSTGRES_PASSWORD`, `CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET`,
 `CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET`, `CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET`,
-`CONFIGURATION_SERVICE_DATABASE_ENCRYPTION_KEY`, `CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY`, and
-`PGADMIN_DEFAULT_PASSWORD` with values generated only for your own environment.
+`CONFIGURATION_SERVICE_DATABASE_ENCRYPTION_KEY`, `CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY`,
+`PGADMIN_DEFAULT_PASSWORD`, and `MSSQL_SA_PASSWORD` with values generated only for your own
+environment.
 
 ### 3. Start the kit
 
@@ -201,6 +213,7 @@ Ed-Fi API v8 pilot kit is up.
   Swagger UI:       https://localhost/swagger
   PGAdmin:          https://localhost/pgadmin
 
+Database engine: postgresql
 Template in use: minimal
 
 Bootstrap (admin) credentials: .../ed-fi-api-v8/.runtime/bootstrap-credentials.json
@@ -230,6 +243,71 @@ To start on the populated template instead of the default minimal one:
 This only takes effect on a database that hasn't been initialized yet. Changing `DATABASE_TEMPLATE`
 on an already-initialized database requires `./reset.sh --start` (see
 [Stopping, resetting, and switching templates](#stopping-resetting-and-switching-templates)).
+
+#### Use SQL Server instead of PostgreSQL
+
+PostgreSQL is the default. To run the Ed-Fi API and CS on Microsoft SQL Server instead, select it
+when you first start the kit:
+
+```shell
+# Bash
+./start.sh --database-engine mssql
+
+# PowerShell
+.\start.ps1 -DatabaseEngine mssql
+```
+
+The option writes `DATABASE_ENGINE=mssql` to `.env` (you can also set that yourself before the first
+start), so later `start`, `stop`, `reset`, `smoke-test`, and `new-credential` runs use SQL Server
+without it. An exported `DATABASE_ENGINE` overrides `.env`, as it does for `docker compose` itself.
+Add `--template populated` / `-Template populated` as usual: both templates and the smoke test work
+on either engine. On success, `start` prints `Database engine: mssql`.
+
+- **It needs an amd64 host.** Microsoft publishes the SQL Server container image for amd64 only.
+- **The database image is built on your machine, and must never be published.** SQL Server's
+  license doesn't allow publishing a Docker image that contains SQL Server, so the kit ships only
+  the recipe, [`sqlserver/Dockerfile`](sqlserver/Dockerfile). The first SQL Server start builds the
+  image `edfi-pilot-sqlserver:local` from it, on top of Microsoft's SQL Server 2025 image
+  (`MSSQL_BASE_IMAGE` in `.env`, pinned by digest and downloaded from `mcr.microsoft.com`). **Don't
+  push this image to any registry, and don't share it any other way.** To build it ahead of the
+  first start, or to rebuild it after changing `MSSQL_BASE_IMAGE`, run `docker compose build db` with
+  `DATABASE_ENGINE=mssql` in `.env`. Details:
+  [`sqlserver/README.md`](sqlserver/README.md).
+- **You accept the SQL Server license on every start.** The kit runs SQL Server Developer edition,
+  which is free and licensed for development and test only. Every SQL Server start shows the
+  [license terms](https://go.microsoft.com/fwlink/?linkid=857698) and asks
+  `Do you accept the SQL Server license terms? [y/N]`. Only `y` or `yes` continues; anything else,
+  including Enter, stops with nothing started. Your answer isn't saved anywhere, so every start asks
+  again. In scripts or CI, where there is no terminal to ask, pass `--accept-sql-server-eula` (Bash)
+  or `-AcceptSqlServerEula` (PowerShell) to accept without the question; without it, `start` stops.
+- **Raw `docker compose up` needs the acceptance too.** After you accept, PowerShell keeps
+  `MSSQL_ACCEPT_EULA=Y` in the current window until you close it; Bash keeps it only inside
+  `start.sh`. The kit's other scripts never create the database container, so they don't need it.
+  A raw `docker compose up` that creates or recreates the `db` container does: without
+  `MSSQL_ACCEPT_EULA=Y` in its environment, SQL Server refuses to run and says so in
+  `docker compose logs db`. In Bash, or in a new PowerShell window, set it yourself for that
+  command, which is your own acceptance of the license:
+
+  ```shell
+  # Bash
+  MSSQL_ACCEPT_EULA=Y docker compose up -d db
+
+  # PowerShell
+  $env:MSSQL_ACCEPT_EULA = 'Y'; docker compose up -d db
+  ```
+
+- **Memory.** `MSSQL_MEMORY_LIMIT_MB` (default `4096`, minimum `2048`) caps SQL Server's memory.
+- **Connecting a database tool.** SQL Server listens on `127.0.0.1,1435` (`MSSQL_PORT`). Log in as
+  `sa` with `MSSQL_SA_PASSWORD` from your `.env`; the database is `MSSQL_DB_NAME` (default
+  `edfi_datamanagementservice`). SQL Server uses a self-signed certificate, so tell your tool to trust
+  it (for example `TrustServerCertificate=true`, or `-C` with `sqlcmd`).
+- **There is no PGAdmin on SQL Server.** PGAdmin works only with PostgreSQL. On SQL Server it isn't
+  started, `start` doesn't print its URL, and `https://localhost/pgadmin/` returns the kit's `503`
+  "service is not reachable" response.
+- **Switching engines deletes the database.** `start` refuses to start one engine while the other
+  engine's database still exists. Run `./reset.sh` first, which deletes all of the kit's data, then
+  start with the engine you want; see
+  [Stopping, resetting, and switching templates](#stopping-resetting-and-switching-templates).
 
 ### 4. Create an integration credential
 
@@ -358,9 +436,10 @@ below, to your network.
 | `https://localhost/api/oauth/token` | OAuth2 token endpoint | client-credentials grant only |
 | `https://localhost/config` | CS | path from `CONFIGURATION_SERVICE_PATH_BASE` (default `config`); manages vendors, applications, and credentials |
 | `https://localhost/swagger/` | Swagger UI | see [below](#things-worth-knowing-before-you-dig-in) -- needs internet access in your browser |
-| `https://localhost/pgadmin/` | PGAdmin | see [below](#things-worth-knowing-before-you-dig-in) -- prompts for the database password |
+| `https://localhost/pgadmin/` | PGAdmin | PostgreSQL only; see [below](#things-worth-knowing-before-you-dig-in) -- prompts for the database password |
 | `https://localhost/data/v3/...` | rewritten to `/api/data/...` | toggle: `DATA_V3_REWRITE_ENABLED` (default `true`); see the caveat below |
 | `127.0.0.1:5435` | PostgreSQL | `POSTGRES_PORT`; for host database tools such as `psql` |
+| `127.0.0.1,1435` | SQL Server, when selected | `MSSQL_PORT`; user `sa`; for host database tools such as `sqlcmd` |
 
 **The `/data/v3` rewrite is a pilot compatibility affordance, not a supported Ed-Fi API v8 path.**
 It exists so a client that hard-codes the legacy `/data/v3` path segment can participate without a
@@ -372,10 +451,11 @@ specifically wants to know.
 replaces the published placeholder values for `POSTGRES_PASSWORD`,
 `CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET`, `CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET`,
 `CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET`, `CONFIGURATION_SERVICE_DATABASE_ENCRYPTION_KEY`,
-`CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY`, and `PGADMIN_DEFAULT_PASSWORD` with values generated only
-for your environment -- nothing in the repository is a value you'd actually authenticate with. Open your own
-`.env` to read one of them (for example, to log into PGAdmin below). `PGADMIN_DEFAULT_EMAIL` stays
-at its example value, `admin@example.com`, unless you change it.
+`CONFIGURATION_SERVICE_IDENTITY_ENCRYPTION_KEY`, `PGADMIN_DEFAULT_PASSWORD`, and `MSSQL_SA_PASSWORD`
+with values generated only for your environment -- nothing in the repository is a value you'd
+actually authenticate with. Open your own `.env` to read one of them (for example, to log into
+PGAdmin below). `PGADMIN_DEFAULT_EMAIL` stays at its example value, `admin@example.com`, unless you
+change it.
 
 ## Trusting the certificate from your own client code
 
@@ -485,6 +565,8 @@ A few behaviors you'll likely run into, each worth one sentence:
 
 - **PGAdmin prompts for the database password on connect.** The preconfigured server definition
   deliberately stores no password; enter `POSTGRES_PASSWORD` from your `.env` when PGAdmin asks.
+  PGAdmin runs only on PostgreSQL; on SQL Server, use your own SQL Server tool (see
+  [Use SQL Server instead of PostgreSQL](#use-sql-server-instead-of-postgresql)).
 - **A Profile created while Ed-Fi API is already running isn't usable until Ed-Fi API restarts** (or up to 30
   minutes pass, Ed-Fi API's Profile cache window) -- the kit ships no Profiles itself, but if you add one
   through CS, restart Ed-Fi API (`docker compose restart dms`) before relying on it.
@@ -513,10 +595,16 @@ to already be there. It adds:
 - **960 students**, 1,873 contacts, 68 staff, 40,320 grades, 13,667 course transcripts, 13,440
   student section associations, and 71 student health records
 
-**Cost relative to the minimal template** (FR-TMPL-10, NFR-PORT-5): about 2 - 5 minutes of sample
+**Cost relative to the minimal template** (FR-TMPL-9, NFR-PORT-5): about 2 - 5 minutes of sample
 data loading on the first start (typically 3 - 8 minutes for a whole clean start), about +140 MB of database
 size (about 194 MB total), and about +570 MB of volume size on disk (about 700 MB total for `db-data`).
-It contains **only the published Ed-Fi synthetic sample data** -- no real student records of any kind.
+These are PostgreSQL figures. It contains **only the published Ed-Fi synthetic sample data** -- no
+real student records of any kind.
+
+<!-- DMS-1740 task 10: replace each TBD below with the measured SQL Server populated figures. -->
+**On SQL Server** the populated template costs about TBD minutes of sample data loading on the first
+start (TBD minutes for a whole clean start), and about TBD MB of volume size on disk (`mssql-data`),
+on top of the SQL Server images described in [Prerequisites](#prerequisites).
 
 These are single-host measurements, not a performance benchmark (NFR-PERF-4): a single-machine
 Compose environment is not a performance-representative deployment, so don't read throughput or
@@ -541,6 +629,9 @@ timing claims into these numbers beyond "how long will my own first start take."
   leave it on unless you specifically need bodies and understand they may contain submitted data.
 
 ## Tuning PostgreSQL for load tests
+
+These settings apply only to PostgreSQL. On SQL Server, the one exposed setting is
+`MSSQL_MEMORY_LIMIT_MB`.
 
 The kit ships PostgreSQL settings tuned from a tester's load runs. Four settings are exposed in
 `.env`:
@@ -604,16 +695,22 @@ delete those directories yourself if you want logs and saved credentials gone to
 - **Stop, keep data:** `./stop.sh` / `.ps1` (`docker compose stop`). Persisted data -- the
   database, the ApiSchema volume, and PGAdmin's data -- is kept. Start it again with `./start.sh`.
 - **Destructive reset:** `./reset.sh` / `.ps1` (`docker compose down -v --remove-orphans`) removes
-  every persisted volume and every file under `.runtime/` except `.gitkeep` -- the bootstrap
-  credential and any credentials you provisioned stop working. `.env` and the TLS certificate are
-  kept. Without `--force`/`-Force`, it prompts for confirmation and shows exactly what will be
-  removed first; answering anything but `yes`, or running it with no terminal attached, changes
-  nothing. Add `--start`/`-Start` to bring the kit back up immediately afterward.
+  every persisted volume, including the database of either engine, and every file under `.runtime/`
+  except `.gitkeep` -- the bootstrap credential and any credentials you provisioned stop working.
+  `.env` and the TLS certificate are kept. Without `--force`/`-Force`, it prompts for confirmation
+  and shows exactly what will be removed first; answering anything but `yes`, or running it with no
+  terminal attached, changes nothing. Add `--start`/`-Start` to bring the kit back up immediately afterward.
 - **Switching `DATABASE_TEMPLATE`:** only takes effect on a database that hasn't been initialized
   yet. Changing it in `.env` (or via `./start.sh --template populated`) against an already-initialized
   database does not reload anything -- the template loader detects the mismatch and leaves the
   database as-is, logging a warning that a reset is required. Run `./reset.sh --start` to actually
   switch.
+- **Switching `DATABASE_ENGINE`** (PostgreSQL or SQL Server): `start` checks the selected engine
+  against the database that already exists, however you selected it (the option, `.env`, or an
+  exported variable). If the other engine's database exists, it stops, changes nothing, and tells
+  you to reset. Run `./reset.sh` (which deletes all of the kit's data), then start with the new
+  engine, for example `./start.sh --database-engine mssql` (PowerShell:
+  `.\start.ps1 -DatabaseEngine mssql`).
 - **Repair bootstrapping without a full reset:** `./bootstrap.sh` / `.ps1` reruns the bootstrap
   credential and baseline hierarchy creation against an already-running stack (`docker compose run
   --rm init-bootstrap`); useful if `bootstrap-credentials.json` was lost or a baseline record was
@@ -622,8 +719,8 @@ delete those directories yourself if you want logs and saved credentials gone to
 ## Troubleshooting
 
 See [`docs/troubleshooting.md`](docs/troubleshooting.md) for port conflicts, certificate trust
-failures, startup timeouts and failures, volume reset, switching templates, and bootstrapping
-failures, each with the exact command or message to look for.
+failures, startup timeouts and failures, SQL Server, volume reset, switching templates, and
+bootstrapping failures, each with the exact command or message to look for.
 
 ## Known limitations
 
@@ -640,18 +737,25 @@ failures, each with the exact command or message to look for.
 - **macOS and arm64 are untested.** Every build and measurement in this kit's verification was done
   on Windows, on an amd64 host. The kit has not been run on macOS, and the locally built `tools`
   image has not been built or run on arm64 (for example, Apple Silicon Macs).
+- **SQL Server needs an amd64 host.** Microsoft publishes the SQL Server container image for amd64
+  only, so the SQL Server option doesn't run on arm64.
+- **PGAdmin is PostgreSQL only.** On SQL Server, `/pgadmin/` returns `503`; use your own SQL Server
+  tool against `127.0.0.1,1435`.
+- **The SQL Server database image is built on your machine.** Its license doesn't allow publishing
+  it, so there is no prebuilt image to pull: the first SQL Server start builds it (see
+  [Use SQL Server instead of PostgreSQL](#use-sql-server-instead-of-postgresql)).
 - **Minimum RAM and CPU haven't been measured.** The kit doesn't publish a RAM or CPU requirement.
 - **The first build and start need internet access.** See [Prerequisites](#prerequisites) for what
   the kit downloads. After that, only your browser reaches out, to load Swagger UI from `unpkg.com`.
 - **Swagger UI needs internet access in your browser.** If your network blocks `unpkg.com`,
   `/swagger/` won't render. The rest of the kit is unaffected.
 - **A `studentAssessment` that references an assessment in a disallowed namespace returns `500`
-  instead of `403`.** The response is `An unexpected problem has occurred.`, and the Ed-Fi API log
-  (`docker compose logs dms`) shows `Npgsql.PostgresException 42P08: could not determine data type
-  of parameter $1` in `CompositeRelationalWriteSecondCommand.MapAuthorizationFailureAsync`. This is
-  an upstream Ed-Fi API issue, not something the kit can fix. Workaround: use an allowed namespace
-  prefix for the assessment (see [Namespace
-  prefixes](docs/credentials-and-claim-sets.md#namespace-prefixes)).
+  instead of `403`.** The response is `An unexpected problem has occurred.`, and on PostgreSQL the
+  Ed-Fi API log (`docker compose logs dms`) shows `Npgsql.PostgresException 42P08: could not
+  determine data type of parameter $1` in
+  `CompositeRelationalWriteSecondCommand.MapAuthorizationFailureAsync`. This is an upstream Ed-Fi API
+  issue, not something the kit can fix. Workaround: use an allowed namespace prefix for the
+  assessment (see [Namespace prefixes](docs/credentials-and-claim-sets.md#namespace-prefixes)).
 - **Swagger UI leaves `pageSize` empty.** Ed-Fi API v8 advertises a default `pageSize` of 500, but rejects
   `pageSize` without `pageToken`. So the kit's Swagger UI removes that default. To page with a
   cursor in Swagger UI, fill in both.
@@ -670,9 +774,9 @@ failures, each with the exact command or message to look for.
 - **The bootstrap credential is a standing broad-access credential in your environment** until you
   remove it (see [`docs/credentials-and-claim-sets.md`](docs/credentials-and-claim-sets.md));
   authorization behavior observed through it is not representative of a production client.
-- Microsoft SQL Server, Ed-Fi Admin App, Keycloak or any external identity provider,
-  multi-tenancy, custom education organization hierarchies, Data Standard versions other than 5.2,
-  Ed-Fi extensions/TPDM, and production deployment guidance are all out of scope for this kit.
+- Ed-Fi Admin App, Keycloak or any external identity provider, multi-tenancy, custom education
+  organization hierarchies, Data Standard versions other than 5.2, Ed-Fi extensions/TPDM, and
+  production deployment guidance are all out of scope for this kit.
 
 ## Feedback
 

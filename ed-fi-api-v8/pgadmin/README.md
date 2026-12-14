@@ -7,6 +7,10 @@ stored. pgAdmin prompts for it, and the value is `POSTGRES_PASSWORD` from `.env`
 
 pgAdmin is reached only through the ingress at `https://<host>/pgadmin/`. It publishes no port.
 
+pgAdmin is PostgreSQL only: it is defined in `compose.db-postgresql.yml`, so it doesn't run when
+`DATABASE_ENGINE=mssql`, and `/pgadmin/` then returns the ingress's `503` "service is not
+reachable" response.
+
 ## Image pin (resolved 2026-09-28)
 
 ```text

@@ -12,6 +12,7 @@ on:
     paths:
       - 'ed-fi-api-v8/**'
       - '.github/workflows/kit-smoke.yml'
+      - '.github/scripts/assert-image-pins.sh'
   schedule:
     # 06:17 UTC daily
     - cron: '17 6 * * *'
@@ -32,7 +33,7 @@ jobs:
         run: >
           shellcheck -x
           start.sh stop.sh reset.sh bootstrap.sh new-credential.sh smoke-test.sh
-          scripts/lib.sh ssl/generate-certificate.sh
+          scripts/lib.sh ssl/generate-certificate.sh sqlserver/entrypoint.sh
 
       - name: shellcheck - container init scripts
         working-directory: ed-fi-api-v8/init
@@ -41,6 +42,9 @@ jobs:
       - name: shellcheck - tools and nginx entrypoint scripts
         working-directory: ed-fi-api-v8
         run: shellcheck tools/bulkloadclient.sh nginx/entrypoint.d/40-kit-features.sh
+
+      - name: shellcheck - CI scripts
+        run: shellcheck .github/scripts/assert-image-pins.sh
 
   psscriptanalyzer:
     name: PSScriptAnalyzer
@@ -53,9 +57,19 @@ jobs:
       contents: read
 
   kit-smoke-minimal:
-    name: Kit smoke test (minimal template)
+    name: Kit smoke test (minimal template, ${{ matrix.database_engine }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # One leg per database engine. The SQL Server database image is built by start's `up --build` on
+    # this runner and discarded with it: SQL Server's license forbids publishing an image that
+    # contains it, so no job here logs in to a registry, pushes, or exports a build cache.
+    strategy:
+      fail-fast: false
+      matrix:
+        database_engine: [postgresql, mssql]
+        include:
+          - database_engine: mssql
+            accept_eula: --accept-sql-server-eula
     # Budget: the README measures a clean minimal `up` in roughly a minute of load time,
     # but a CI runner also pays for every image pull and the tools image's from-scratch build
     # (dotnet/sdk-based) on every run, with no layer cache carried over between runs. 20 minutes
@@ -73,11 +87,20 @@ jobs:
           docker version
           docker compose version
 
-      - name: Start the kit (minimal template)
-        run: ./ed-fi-api-v8/start.sh --template minimal
+      - name: Start the kit (minimal template, ${{ matrix.database_engine }})
+        run: >
+          ./ed-fi-api-v8/start.sh --template minimal
+          --database-engine ${{ matrix.database_engine }} ${{ matrix.accept_eula }}
 
       - name: Run the smoke test
         run: ./ed-fi-api-v8/smoke-test.sh
+
+      # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
+      # the committed .env.example (tag and digest). Bash in every job, so one script serves both
+      # shells; its output stays in the job log.
+      - name: Check the running images against the .env.example pins
+        shell: bash
+        run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
 
       # From here on, run regardless of whether the steps above succeeded, so a failure is
       # debuggable from the Actions UI without re-running anything.
@@ -90,7 +113,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kit-smoke-logs-minimal
+          name: kit-smoke-logs-minimal-${{ matrix.database_engine }}
           path: |
             ed-fi-api-v8/logs/
             ed-fi-api-v8/compose-logs.txt
@@ -102,9 +125,18 @@ jobs:
         run: ./ed-fi-api-v8/reset.sh --force
 
   kit-smoke-minimal-pwsh:
-    name: Kit smoke test (minimal template, PowerShell)
+    name: Kit smoke test (minimal template, PowerShell, ${{ matrix.database_engine }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # The same engine matrix as kit-smoke-minimal (see its comment): no registry login, push or
+    # cache export.
+    strategy:
+      fail-fast: false
+      matrix:
+        database_engine: [postgresql, mssql]
+        include:
+          - database_engine: mssql
+            accept_eula: -AcceptSqlServerEula
     # Same budget as the Bash minimal job; this one drives the stack through the .ps1 scripts so
     # PowerShell-only regressions fail CI instead of relying on manual QA.
     timeout-minutes: 20
@@ -123,8 +155,10 @@ jobs:
           docker version
           docker compose version
 
-      - name: Start the kit (minimal template)
-        run: ./ed-fi-api-v8/start.ps1 -Template minimal
+      - name: Start the kit (minimal template, ${{ matrix.database_engine }})
+        run: >
+          ./ed-fi-api-v8/start.ps1 -Template minimal
+          -DatabaseEngine ${{ matrix.database_engine }} ${{ matrix.accept_eula }}
 
       - name: Run the smoke test
         run: ./ed-fi-api-v8/smoke-test.ps1
@@ -136,6 +170,13 @@ jobs:
           ./new-credential.ps1 -Shape assessment -Name ci-assessment
           ./new-credential.ps1 -Shape warehouse -Name ci-warehouse
 
+      # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
+      # the committed .env.example (tag and digest). Bash in every job, so one script serves both
+      # shells; its output stays in the job log.
+      - name: Check the running images against the .env.example pins
+        shell: bash
+        run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
+
       # From here on, run regardless of whether the steps above succeeded.
       - name: Collect docker compose logs
         if: always()
@@ -146,7 +187,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kit-smoke-logs-minimal-pwsh
+          name: kit-smoke-logs-minimal-pwsh-${{ matrix.database_engine }}
           path: |
             ed-fi-api-v8/logs/
             ed-fi-api-v8/compose-logs.txt
@@ -158,10 +199,19 @@ jobs:
         run: ./ed-fi-api-v8/reset.ps1 -Force
 
   kit-smoke-populated:
-    name: Kit smoke test (populated template)
+    name: Kit smoke test (populated template, ${{ matrix.database_engine }})
     # This is an expensive job - do not run it on every pull request
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # The same engine matrix as kit-smoke-minimal (see its comment): no registry login, push or
+    # cache export.
+    strategy:
+      fail-fast: false
+      matrix:
+        database_engine: [postgresql, mssql]
+        include:
+          - database_engine: mssql
+            accept_eula: --accept-sql-server-eula
     # Budget: the README measures a clean populated `up` at about 200s (around 3.3
     # minutes) of load time on a reference host, and about 8 minutes for the whole clean stack
     # end-to-end there. A CI runner also pays for image pulls and the tools image build on every
@@ -180,11 +230,20 @@ jobs:
           docker version
           docker compose version
 
-      - name: Start the kit (populated template)
-        run: ./ed-fi-api-v8/start.sh --template populated
+      - name: Start the kit (populated template, ${{ matrix.database_engine }})
+        run: >
+          ./ed-fi-api-v8/start.sh --template populated
+          --database-engine ${{ matrix.database_engine }} ${{ matrix.accept_eula }}
 
       - name: Run the smoke test
         run: ./ed-fi-api-v8/smoke-test.sh
+
+      # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
+      # the committed .env.example (tag and digest). Bash in every job, so one script serves both
+      # shells; its output stays in the job log.
+      - name: Check the running images against the .env.example pins
+        shell: bash
+        run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
 
       - name: Collect docker compose logs
         if: always()
@@ -195,7 +254,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kit-smoke-logs-populated
+          name: kit-smoke-logs-populated-${{ matrix.database_engine }}
           path: |
             ed-fi-api-v8/logs/
             ed-fi-api-v8/compose-logs.txt

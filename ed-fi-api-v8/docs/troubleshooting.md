@@ -1,13 +1,15 @@
 # Troubleshooting
 
 Companion to the [main README](../README.md). Covers port conflicts, certificate trust failures,
-startup timeouts and failures, volume reset, switching templates, and bootstrapping failures.
+startup timeouts and failures, SQL Server, volume reset, switching templates, and bootstrapping
+failures.
 
 ## Port conflicts
 
-The kit binds `HTTP_PORT` (default `80`), `HTTPS_PORT` (default `443`), and `POSTGRES_PORT`
-(default `5435`) on `BIND_ADDRESS` (default `127.0.0.1`). If one of those is already in use on your
-host, Compose will fail to bring up `nginx` or `db`. Change the conflicting value(s) in `.env` before
+The kit binds `HTTP_PORT` (default `80`), `HTTPS_PORT` (default `443`), and the database port on
+`BIND_ADDRESS` (default `127.0.0.1`): `POSTGRES_PORT` (default `5435`) on PostgreSQL, or `MSSQL_PORT`
+(default `1435`) on SQL Server. If one of those is already in use on your host, Compose will fail to
+bring up `nginx` or `db`. Change the conflicting value(s) in `.env` before
 starting -- or before re-running `start` if you already have a `.env` -- and start again. No other
 host port is published by this kit.
 
@@ -111,7 +113,56 @@ if one is invalid.
 
 The first `up` on a clean host also builds the `tools` image (a locally built image used by every
 one-shot init step) and, on `DATABASE_TEMPLATE=populated`, loads the sample data set -- budget
-several minutes for a clean first start before concluding something has hung.
+several minutes for a clean first start before concluding something has hung. On SQL Server, the
+first `up` also downloads the SQL Server base image and builds the database image from it.
+
+## SQL Server
+
+These apply only with `DATABASE_ENGINE=mssql`; see
+[Use SQL Server instead of PostgreSQL](../README.md#use-sql-server-instead-of-postgresql).
+
+- **`start` stops at the license question.** Every SQL Server start asks
+  `Do you accept the SQL Server license terms? [y/N]`, and anything but `y` or `yes` stops it with
+  `The SQL Server license terms were not accepted. Nothing was started.` With no terminal to ask
+  (a script, CI, or redirected input), it stops with `No terminal to ask whether you accept the SQL
+  Server license terms`. Pass `--accept-sql-server-eula` (Bash) or `-AcceptSqlServerEula`
+  (PowerShell) to accept without the question.
+- **`start` says `MSSQL_BASE_IMAGE is empty` or `MSSQL_SA_PASSWORD is empty`.** Your `.env` predates
+  the SQL Server option. Copy the SQL Server section from `.env.example` into `.env`, and set your
+  own `MSSQL_SA_PASSWORD`: at least 8 characters, from three of uppercase, lowercase, digits, and
+  symbols.
+- **`start` says the project `already holds a PostgreSQL database` (or `a SQL Server database`).**
+  You selected one engine while the other engine's database still exists. Switching engines needs a
+  reset, which deletes all of the kit's data: run `./reset.sh`, then start with the engine you want.
+  To keep your data instead, set `DATABASE_ENGINE` back in `.env` (or unset an exported one).
+- **`MSSQL_PORT` is in use.** The default is `1435`, not SQL Server's usual `1433`, so a SQL Server
+  you already run is unlikely to collide. If something holds it anyway, set `MSSQL_PORT` to a free
+  port in `.env` and start again (see [Port conflicts](#port-conflicts)).
+- **The database image doesn't build.** The build downloads `MSSQL_BASE_IMAGE` from
+  `mcr.microsoft.com`; a network that blocks it fails the build with a pull error. SQL Server isn't
+  supported on arm64 hosts (for example Apple Silicon): Microsoft publishes its container image for
+  amd64 only. To retry the build alone, run `docker compose build db` (with `DATABASE_ENGINE=mssql`
+  in `.env`).
+- **The `db` service never becomes healthy.** `db` is healthy only once SQL Server is running and the
+  database `MSSQL_DB_NAME` is online with snapshot isolation on. Read its log:
+
+  ```shell
+  docker compose logs db
+  ```
+
+  The kit's own lines start with `[kit-sqlserver]`, and a successful start ends with
+  `database edfi_datamanagementservice is ready (ONLINE, READ_COMMITTED_SNAPSHOT ON,
+  ALLOW_SNAPSHOT_ISOLATION ON)`. Common causes:
+  - **Memory.** SQL Server needs at least 2048 MB. Keep `MSSQL_MEMORY_LIMIT_MB` at `2048` or more
+    (default `4096`), and give Docker Desktop (or the WSL 2 VM) comfortably more than that.
+  - **The license wasn't accepted for this container.** SQL Server's log says the license (EULA)
+    must be accepted. That happens when a raw `docker compose up` created or recreated `db` without
+    `MSSQL_ACCEPT_EULA=Y` in its environment; run `./start.sh` (or `.\start.ps1`) instead, which asks.
+  - **The `sa` password.** SQL Server rejects a `MSSQL_SA_PASSWORD` that doesn't meet its
+    complexity rules, and its log says so. It also sets the password only the first time it
+    initializes its volume, so changing `MSSQL_SA_PASSWORD` in `.env` later makes the kit's logins
+    fail. In either case, fix the value in `.env`, run `./reset.sh` (which deletes the kit's data),
+    and start again.
 
 ## Token requests return HTTP 429
 
@@ -135,10 +186,11 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh --force --start   # reset, then start again immediately
 ```
 
-It removes the database volume, the ApiSchema volume, the Data Standard download cache, PGAdmin's
-data volume, and every file under `.runtime/` except `.gitkeep` (so the bootstrap credential and any
-credentials you provisioned with `new-credential` stop working). It keeps `.env` and the TLS
-certificate -- only data, not configuration, is destroyed.
+It removes the database volume (PostgreSQL's or SQL Server's), the ApiSchema volume, the Data
+Standard download cache, PGAdmin's data volume, and every file under `.runtime/` except `.gitkeep`
+(so the bootstrap credential and any credentials you provisioned with `new-credential` stop
+working). It keeps `.env` and the TLS certificate -- only data, not configuration, is destroyed.
+Reset is also how you switch between PostgreSQL and SQL Server.
 
 ## Switching templates
 
