@@ -8,6 +8,8 @@ v8](https://docs.ed-fi.org/reference/ed-fi-api/8/).
 * [Client Integration Pilot Test Proposal](./docs/client-integration-pilot-test-proposal.md)
 * [Ed-Fi API v8 Pilot Testing Kit](./ed-fi-api-v8/README.md) -- the Docker Compose environment
   itself: setup, credentials, and troubleshooting for pilot participants.
+* [Updating the kit to a new Ed-Fi API release](./docs/updating-ed-fi-api-release.md) -- the
+  maintainer checklist for moving the kit's pins to a new release.
 
 > [!TIP]
 > For more information on the transition from the legacy Ed-Fi ODS/API to Ed-Fi

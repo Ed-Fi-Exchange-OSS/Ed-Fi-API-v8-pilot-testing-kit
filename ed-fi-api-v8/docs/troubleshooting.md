@@ -1,8 +1,8 @@
 # Troubleshooting
 
 Companion to the [main README](../README.md). Covers port conflicts, certificate trust failures,
-startup timeouts and failures, SQL Server, volume reset, switching templates, and bootstrapping
-failures.
+startup timeouts and failures, SQL Server, volume reset, switching templates, bootstrapping
+failures, and updating an existing kit.
 
 ## Port conflicts
 
@@ -244,6 +244,36 @@ fixed:
 This requires the stack to already be running (`./start.sh` first) -- otherwise it fails fast with
 a message telling you to start the stack first, rather than letting `docker compose run` silently
 bring up every dependency on its own.
+
+## Updating an existing kit
+
+What happens when you pull a newer version of this kit into a folder where it already runs:
+
+- **Your `.env` is kept as it is.** Nothing rewrites it. `start` lists any variables that are new in
+  `.env.example`, with their defaults (secret values aren't shown); add one to your `.env` only to
+  change it.
+- **Your data is kept.** Steps that run only when a database is first initialized, such as loading
+  the template and seeding school years, don't run again.
+- **When a kit version moves to new Ed-Fi API images,** your `.env` still pins the old ones. To move
+  to the new ones, which deletes all of the kit's data:
+  1. Reset: `./reset.sh` (or `.\reset.ps1`). It comes first, because `start` won't create a new
+     `.env` while the old data exists.
+  2. Delete `.env`, after noting any settings you changed (for example ports).
+  3. Start, with the same `--database-engine` and `--template` options as before. It writes a fresh
+     `.env` with new secrets. If a port you had changed is taken, start stops before running
+     anything: set it in the new `.env` and start again.
+
+**This version** (the SQL Server option, still on Ed-Fi API 8.1.0) keeps the same images, so your
+`.env` and data keep working on PostgreSQL without any step. Two things need a reset, which deletes
+all of the kit's data:
+
+- **School years through 2050.** Kits set up before this version seeded school years only through
+  2037. Reset and start again to get 1991-2050.
+- **Using SQL Server.** Reset, then either delete `.env` and run `./start.sh --database-engine mssql`
+  (PowerShell: `.\start.ps1 -DatabaseEngine mssql`) for a fresh `.env` with every new setting, or keep
+  your `.env` and first copy into it the SQL Server section and the `SQLCMD_VERSION` and
+  `SQLCMD_SHA256` lines from `.env.example`, with your own `MSSQL_SA_PASSWORD`. Without them, start
+  (or the tools image build) stops and names what's missing.
 
 ## Upgrading from 8.1.0-beta1
 

@@ -137,6 +137,9 @@ Git Bash on Windows) and PowerShell 7 commands behave identically.
 > Already running a previous release (8.1.0-beta1 or earlier)? Don't try to upgrade in place. Delete
 > it and start over; see [Upgrading from 8.1.0-beta1](docs/troubleshooting.md#upgrading-from-810-beta1).
 > This deletes all of the kit's data.
+>
+> Already running an 8.1.0 kit and pulling a newer version? See
+> [Updating an existing kit](docs/troubleshooting.md#updating-an-existing-kit).
 
 ### 1. Clone and change into the kit directory
 
@@ -739,6 +742,11 @@ bootstrapping failures, each with the exact command or message to look for.
   image has not been built or run on arm64 (for example, Apple Silicon Macs).
 - **SQL Server needs an amd64 host.** Microsoft publishes the SQL Server container image for amd64
   only, so the SQL Server option doesn't run on arm64.
+- **On Ed-Fi API 8.1.0, writes to SQL Server are slower than to PostgreSQL.** In the kit's CI, a
+  clean start on the populated template took about 11 minutes on SQL Server against about 7 on
+  PostgreSQL, image downloads and builds included. Ed-Fi API 8.1.1 fixes the slow SQL Server writes
+  (DMS-1721) and another SQL Server write-path issue (DMS-1724); the kit will move to it once it is
+  published. Keep this in mind when you compare the two engines' timings.
 - **PGAdmin is PostgreSQL only.** On SQL Server, `/pgadmin/` returns `503`; use your own SQL Server
   tool against `127.0.0.1,1435`.
 - **The SQL Server database image is built on your machine.** Its license doesn't allow publishing
