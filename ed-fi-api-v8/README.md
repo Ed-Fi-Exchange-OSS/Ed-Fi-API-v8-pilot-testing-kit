@@ -86,7 +86,8 @@ defined the first time they're used; the full set of definitions is in the
   volume itself: roughly 130 MB total for the **minimal** template, or roughly 700 MB total for the
   **populated** template (measured during kit verification; see
   [The populated template](#the-populated-template) for the full breakdown). SQL Server needs about
-  2.2 GB more for its base image and the database image built from it.
+  2.2 GB more for its base image and the database image built from it, and its database volume is
+  larger: roughly 360 MB on **minimal** and 1.5 GB on **populated**.
 - **Memory for SQL Server.** If you select SQL Server, it is capped at `MSSQL_MEMORY_LIMIT_MB`
   (default `4096`; SQL Server needs at least `2048`). Docker Desktop (or the WSL 2 VM) needs
   comfortably more than that, because the other services need memory too.
@@ -604,10 +605,11 @@ size (about 194 MB total), and about +570 MB of volume size on disk (about 700 M
 These are PostgreSQL figures. It contains **only the published Ed-Fi synthetic sample data** -- no
 real student records of any kind.
 
-<!-- DMS-1740 task 10: replace each TBD below with the measured SQL Server populated figures. -->
-**On SQL Server** the populated template costs about TBD minutes of sample data loading on the first
-start (TBD minutes for a whole clean start), and about TBD MB of volume size on disk (`mssql-data`),
-on top of the SQL Server images described in [Prerequisites](#prerequisites).
+**On SQL Server** (Ed-Fi API 8.1.0), the populated template takes about 5 minutes of sample data
+loading on the first start (about 7 minutes for a whole clean start, with the images already built),
+and adds about 1.1 GB of volume size on disk (about 1.5 GB total for `mssql-data`, against about
+360 MB on the minimal template). That is on top of the SQL Server images described in
+[Prerequisites](#prerequisites).
 
 These are single-host measurements, not a performance benchmark (NFR-PERF-4): a single-machine
 Compose environment is not a performance-representative deployment, so don't read throughput or
