@@ -6,18 +6,20 @@ failures, and updating an existing kit.
 
 ## Port conflicts
 
-The kit binds `HTTP_PORT` (default `80`), `HTTPS_PORT` (default `443`), and the database port on
-`BIND_ADDRESS` (default `127.0.0.1`): `POSTGRES_PORT` (default `5435`) on PostgreSQL, or `MSSQL_PORT`
-(default `1435`) on SQL Server. If one of those is already in use on your host, Compose will fail to
-bring up `nginx` or `db`. Change the conflicting value(s) in `.env` before
-starting -- or before re-running `start` if you already have a `.env` -- and start again. No other
-host port is published by this kit.
+The kit binds `HTTP_PORT` (default `80`) and `HTTPS_PORT` (default `443`) on `BIND_ADDRESS` (default
+`127.0.0.1`), and the database port on `127.0.0.1` only, whatever `BIND_ADDRESS` is: `POSTGRES_PORT`
+(default `5435`) on PostgreSQL, or `MSSQL_PORT` (default `1435`) on SQL Server. If one of those is
+already in use on your host, Compose will fail to bring up `nginx` or `db`. Change the conflicting
+value(s) in `.env` before starting -- or before re-running `start` if you already have a `.env` --
+and start again. No other host port is published by this kit.
 
-`start` checks these three ports before it runs Compose. If something is already accepting
-connections on one, it stops without starting anything and names the variable(s) to change. It skips
-the check for a port the kit's own running `nginx` or `db` holds, so re-running `start` on a running
-stack still works. The check only sees listeners reachable at `BIND_ADDRESS`; a conflict it misses
-still surfaces as Compose's bind error.
+`start` checks these three ports before it runs Compose, each at the address it binds: the NGINX
+ports at `BIND_ADDRESS` (at `127.0.0.1` when that is `0.0.0.0`), and the database port at
+`127.0.0.1`. If something is already accepting connections on one, it stops without starting
+anything and names the variable(s) to change, with the address. It skips the check for a port the
+kit's own running `nginx` or `db` holds, so re-running `start` on a running stack still works. A
+listener bound only to some other address isn't seen; a conflict the check misses still surfaces as
+Compose's bind error.
 
 Changing `HTTPS_PORT` also requires changing `PUBLIC_ORIGIN`, because the printed URLs, the saved
 credential files (token URL, `apiBaseUrl`, and `dataApiBaseUrl`), and the CORS origins are all built from

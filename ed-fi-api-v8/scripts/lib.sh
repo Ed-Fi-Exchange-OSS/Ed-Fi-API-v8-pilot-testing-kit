@@ -849,33 +849,38 @@ _kit_port_in_use() {
 # kit_check_ports -- fail before `docker compose up` if a host port the kit publishes is taken,
 # instead of leaving the user with Compose's bind error after images have been pulled and built.
 # A port the kit's own running service holds is skipped, so re-running start against a running stack
-# still exits 0. Only listeners reachable at BIND_ADDRESS are seen (a listener bound to some other
-# interface only is not detected; Compose then reports it).
+# still exits 0. Each port is probed at the address it is published on: NGINX's at BIND_ADDRESS
+# (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port at 127.0.0.1, where
+# compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
+# interface is not detected; Compose then reports it.
 #
 # The database port is the one Compose resolved for db (kit_compose_model), so an exported or
 # interpolated value is the one probed; its variable is POSTGRES_PORT or MSSQL_PORT by engine.
 kit_check_ports() {
-    local project="$1" engine="$2" db_port="$3" bind probe_host conflicts="" entry var rest port service
-    local db_var=POSTGRES_PORT
+    local project="$1" engine="$2" db_port="$3" bind nginx_host conflicts="" entry var rest port
+    local service host db_var=POSTGRES_PORT
     [ "$engine" = mssql ] && db_var=MSSQL_PORT
     bind=$(kit_env_get BIND_ADDRESS "127.0.0.1")
-    probe_host="$bind"
-    case "$bind" in 0.0.0.0 | "" | "::") probe_host="127.0.0.1" ;; esac
+    nginx_host="$bind"
+    case "$bind" in 0.0.0.0 | "" | "::") nginx_host="127.0.0.1" ;; esac
+    # VAR:port:service:host -- the host last, since an IPv6 BIND_ADDRESS contains colons.
     for entry in \
-        "HTTPS_PORT:$(kit_env_get HTTPS_PORT "443"):nginx" \
-        "HTTP_PORT:$(kit_env_get HTTP_PORT "80"):nginx" \
-        "$db_var:$db_port:db"; do
+        "HTTPS_PORT:$(kit_env_get HTTPS_PORT "443"):nginx:$nginx_host" \
+        "HTTP_PORT:$(kit_env_get HTTP_PORT "80"):nginx:$nginx_host" \
+        "$db_var:$db_port:db:127.0.0.1"; do
         var="${entry%%:*}"
         rest="${entry#*:}"
         port="${rest%%:*}"
-        service="${rest#*:}"
+        rest="${rest#*:}"
+        service="${rest%%:*}"
+        host="${rest#*:}"
         kit_stack_running "$service" "$project" && continue
-        if _kit_port_in_use "$probe_host" "$port"; then
-            conflicts="$conflicts $var=$port"
+        if _kit_port_in_use "$host" "$port"; then
+            conflicts="$conflicts $var=$port (on $host)"
         fi
     done
     [ -n "$conflicts" ] || return 0
-    kit_warn "These host ports are already in use on $probe_host:$conflicts"
+    kit_warn "These host ports are already in use:$conflicts"
     kit_warn "Pick free ports by setting the variable(s) above in $(_kit_env_file), then run start again."
     kit_warn "Example: HTTPS_PORT=8443, HTTP_PORT=8080, PUBLIC_ORIGIN=https://localhost:8443"
     kit_warn "PUBLIC_ORIGIN must carry the same port as HTTPS_PORT (omit the port only for 443)."

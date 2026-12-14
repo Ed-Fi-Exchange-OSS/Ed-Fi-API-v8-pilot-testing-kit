@@ -922,8 +922,10 @@ function Test-KitPortInUse {
 # Assert-KitPortsFree -- fail before `docker compose up` if a host port the kit publishes is taken,
 # instead of leaving the user with Compose's bind error after images have been pulled and built. A
 # port the kit's own running service holds is skipped, so re-running start against a running stack
-# still exits 0. Only listeners reachable at BIND_ADDRESS are seen (a listener bound to some other
-# interface only is not detected; Compose then reports it).
+# still exits 0. Each port is probed at the address it is published on: NGINX's at BIND_ADDRESS
+# (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port at 127.0.0.1, where
+# compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
+# interface is not detected; Compose then reports it.
 #
 # The database port is the one Compose resolved for db (Get-KitComposeModel), so an exported or
 # interpolated value is the one probed; its variable is POSTGRES_PORT or MSSQL_PORT by engine.
@@ -934,12 +936,14 @@ function Assert-KitPortsFree {
         [Parameter(Mandatory)][string] $DbPort
     )
     $bind = Get-KitEnvValue -Name 'BIND_ADDRESS' -Default '127.0.0.1'
-    $probeHost = if ($bind -in @('', '0.0.0.0', '::')) { '127.0.0.1' } else { $bind }
+    $nginxHost = if ($bind -in @('', '0.0.0.0', '::')) { '127.0.0.1' } else { $bind }
     $dbVar = if ($Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
     $checks = @(
-        @{ Name = 'HTTPS_PORT'; Port = (Get-KitEnvValue -Name 'HTTPS_PORT' -Default '443'); Service = 'nginx' },
-        @{ Name = 'HTTP_PORT'; Port = (Get-KitEnvValue -Name 'HTTP_PORT' -Default '80'); Service = 'nginx' },
-        @{ Name = $dbVar; Port = $DbPort; Service = 'db' }
+        @{ Name = 'HTTPS_PORT'; Port = (Get-KitEnvValue -Name 'HTTPS_PORT' -Default '443'); Service = 'nginx'
+            Address = $nginxHost },
+        @{ Name = 'HTTP_PORT'; Port = (Get-KitEnvValue -Name 'HTTP_PORT' -Default '80'); Service = 'nginx'
+            Address = $nginxHost },
+        @{ Name = $dbVar; Port = $DbPort; Service = 'db'; Address = '127.0.0.1' }
     )
     $conflicts = @()
     foreach ($check in $checks) {
@@ -947,12 +951,12 @@ function Assert-KitPortsFree {
         if (Test-KitStackRunning -Service $check.Service -Project $Project) { continue }
         $portNumber = 0
         if (-not [int]::TryParse($port, [ref] $portNumber)) { continue }
-        if (Test-KitPortInUse -Address $probeHost -Port $portNumber) {
-            $conflicts += "$($check.Name)=$port"
+        if (Test-KitPortInUse -Address $check.Address -Port $portNumber) {
+            $conflicts += "$($check.Name)=$port (on $($check.Address))"
         }
     }
     if ($conflicts.Count -eq 0) { return }
-    Write-KitWarn "These host ports are already in use on ${probeHost}: $($conflicts -join ' ')"
+    Write-KitWarn "These host ports are already in use: $($conflicts -join ' ')"
     Write-KitWarn "Pick free ports by setting the variable(s) above in $(Get-KitEnvFile), then run start again."
     Write-KitWarn 'Example: HTTPS_PORT=8443, HTTP_PORT=8080, PUBLIC_ORIGIN=https://localhost:8443'
     Write-KitWarn 'PUBLIC_ORIGIN must carry the same port as HTTPS_PORT (omit the port only for 443).'
