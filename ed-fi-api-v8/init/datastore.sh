@@ -78,13 +78,15 @@ log "$STEP_CHECK" "data store '$DATASTORE_NAME' not found, registering"
 PROVIDER=$(kit_db_datastore_provider)
 CONNECTION_STRING=$(kit_db_datastore_connection_string)
 
+# The connection string carries the database password, so it reaches jq on stdin (printf is a shell
+# builtin, so it is never in any process's argv) and is read raw and whole (-R -s) as `.`; only the
+# non-secret fields are --arg.
 BODY_FILE="$WORK_DIR/register-body.json"
-jq -n \
+printf '%s' "$CONNECTION_STRING" | jq -R -s \
     --arg name "$DATASTORE_NAME" \
     --arg dataStoreType "Development" \
     --arg provider "$PROVIDER" \
-    --arg connectionString "$CONNECTION_STRING" \
-    '{name: $name, dataStoreType: $dataStoreType, provider: $provider, connectionString: $connectionString}' \
+    '{name: $name, dataStoreType: $dataStoreType, provider: $provider, connectionString: .}' \
     >"$BODY_FILE"
 
 RESPONSE_FILE="$WORK_DIR/register-response.json"

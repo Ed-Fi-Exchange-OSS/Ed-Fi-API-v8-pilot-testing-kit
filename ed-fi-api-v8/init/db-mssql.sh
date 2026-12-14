@@ -277,7 +277,8 @@ kit_db_datastore_provider() {
 
 # kit_db_datastore_connection_string -> the connection string Ed-Fi API v8 uses for its data, as
 # registered in CS. DMS_DB_MAX_POOL_SIZE feeds SqlClient's "Max Pool Size", not CS's pool. It
-# carries the password: callers put it only in the request body, never in a log line.
+# carries the password: callers put it only in the request body (on stdin, never in argv), never in
+# a log line.
 kit_db_datastore_connection_string() {
     printf 'Server=db;Database=%s;User Id=sa;Password=%s;TrustServerCertificate=true;Max Pool Size=%s;' \
         "$MSSQL_DB_NAME" "$MSSQL_SA_PASSWORD" "$DMS_DB_MAX_POOL_SIZE"
@@ -338,7 +339,7 @@ SQL
 # Verification counts (init/template.sh)
 # ------------------------------------------------------------------------------------------------
 
-# kit_db_row_count <descriptor|student|school|school-year-type> -> the table's row count. Only this
+# kit_db_row_count <descriptor|student|school> -> the table's row count. Only this
 # closed list of tables, generated from the DS 5.2 ApiSchema (names confirmed with
 # `api-schema-tools ddl emit --dialect mssql`); anything else dies.
 kit_db_row_count() {
@@ -353,10 +354,6 @@ SQL
             ;;
         school) kit_sqlcmd <<'SQL'
 SELECT COUNT_BIG(*) FROM edfi.School;
-SQL
-            ;;
-        school-year-type) kit_sqlcmd <<'SQL'
-SELECT COUNT_BIG(*) FROM edfi.SchoolYearType;
 SQL
             ;;
         *) die db-mssql "kit_db_row_count: unknown table key '$1'" ;;

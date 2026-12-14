@@ -197,7 +197,8 @@ kit_db_datastore_provider() {
 
 # kit_db_datastore_connection_string -> the connection string Ed-Fi API v8 uses for its data, as
 # registered in CS. DMS_DB_MAX_POOL_SIZE feeds Npgsql's "Maximum Pool Size", not CS's pool. It
-# carries the password: callers put it only in the request body, never in a log line.
+# carries the password: callers put it only in the request body (on stdin, never in argv), never in
+# a log line.
 kit_db_datastore_connection_string() {
     printf 'host=db;port=5432;username=postgres;password=%s;database=%s;Maximum Pool Size=%s;' \
         "$POSTGRES_PASSWORD" "$POSTGRES_DB_NAME" "$DMS_DB_MAX_POOL_SIZE"
@@ -252,7 +253,7 @@ SQL
 # Verification counts (init/template.sh)
 # ------------------------------------------------------------------------------------------------
 
-# kit_db_row_count <descriptor|student|school|school-year-type> -> the table's row count. Only this
+# kit_db_row_count <descriptor|student|school> -> the table's row count. Only this
 # closed list of tables, generated from the DS 5.2 ApiSchema (names confirmed with
 # `api-schema-tools ddl emit`); anything else dies.
 kit_db_row_count() {
@@ -260,7 +261,6 @@ kit_db_row_count() {
         descriptor) kit_psql -c 'SELECT count(*) FROM dms."Descriptor";' ;;
         student) kit_psql -c 'SELECT count(*) FROM edfi."Student";' ;;
         school) kit_psql -c 'SELECT count(*) FROM edfi."School";' ;;
-        school-year-type) kit_psql -c 'SELECT count(*) FROM edfi."SchoolYearType";' ;;
         *) die db-postgresql "kit_db_row_count: unknown table key '$1'" ;;
     esac
 }

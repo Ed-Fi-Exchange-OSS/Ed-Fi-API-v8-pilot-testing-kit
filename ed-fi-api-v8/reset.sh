@@ -45,8 +45,10 @@ anything other than "yes" -- or running without --force with no terminal attache
 changes nothing and exits non-zero.
 
 With --start, it first makes these checks, which ./start.sh would also make, and stops before
-anything is deleted if one fails, so a reset never leaves a start it can already tell would fail:
+anything is deleted if one fails:
   - DATABASE_ENGINE must not be exported but empty in this shell;
+  - HTTPS_PORT and PUBLIC_ORIGIN, as Compose resolves them (.env plus exported values), must
+    agree: PUBLIC_ORIGIN carries HTTPS_PORT's port (none, or :443, for 443);
   - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
     MSSQL_SA_PASSWORD must be set and the password usable, and with no terminal attached to ask
     about the SQL Server license, --accept-sql-server-eula is needed.
@@ -97,18 +99,22 @@ fi
 kit_compose_model
 project="$KIT_MODEL_PROJECT"
 
-# With --start on SQL Server, what start would refuse is refused here, before anything is deleted:
-# start's own checks of the SQL Server settings, and its license gate when no terminal can answer it
-# (the same [ -t 0 ] test kit_accept_sql_server_license makes). With a terminal, start asks.
-if [ "$start_after" = true ] && [ "$KIT_MODEL_ENGINE" = mssql ]; then
-    kit_log "--start on SQL Server: checking what ./start.sh needs before deleting anything."
-    kit_check_mssql_required
-    if [ "$accept_eula" != true ] && [ ! -t 0 ]; then
-        kit_die "--start would run ./start.sh on SQL Server, which needs you to accept the SQL Server" \
-            "license terms, and there is no terminal to ask. Read them at" \
-            "$KIT_SQL_SERVER_LICENSE_URL and re-run with --start --accept-sql-server-eula to accept." \
-            "Nothing was changed."
+# With --start, what start would refuse on configuration alone is refused here, before anything is
+# deleted, with start's own checks on this model: on SQL Server, the SQL Server settings and the
+# license gate when no terminal can answer it (the same [ -t 0 ] test kit_accept_sql_server_license
+# makes; with a terminal, start asks); on either engine, HTTPS_PORT against PUBLIC_ORIGIN.
+if [ "$start_after" = true ]; then
+    kit_log "--start: checking what ./start.sh needs before deleting anything."
+    if [ "$KIT_MODEL_ENGINE" = mssql ]; then
+        kit_check_mssql_required
+        if [ "$accept_eula" != true ] && [ ! -t 0 ]; then
+            kit_die "--start would run ./start.sh on SQL Server, which needs you to accept the SQL" \
+                "Server license terms, and there is no terminal to ask. Read them at" \
+                "$KIT_SQL_SERVER_LICENSE_URL and re-run with --start --accept-sql-server-eula to" \
+                "accept. Nothing was changed."
+        fi
     fi
+    kit_check_public_origin
 fi
 
 if [ "$force" != true ]; then

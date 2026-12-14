@@ -196,12 +196,14 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh --force --start --accept-sql-server-eula   # the same on SQL Server, with no terminal
 ```
 
-With `--start`, reset first makes the checks of start that can already tell the start would fail,
-and stops before deleting anything if one does. It refuses a `DATABASE_ENGINE` that is exported (or,
-in PowerShell, set in the session) but empty. On SQL Server it also checks the SQL Server settings,
-and with no terminal attached it needs `--accept-sql-server-eula` (PowerShell:
-`-AcceptSqlServerEula`), which it passes on to start. That option is accepted only together with
-`--start`.
+With `--start`, reset first makes some of start's checks on the configuration, and stops before
+deleting anything if one fails. It refuses a `DATABASE_ENGINE` that is exported (or, in PowerShell,
+set in the session) but empty, and an `HTTPS_PORT` that `PUBLIC_ORIGIN` doesn't match (see [Port
+conflicts](#port-conflicts)), both as Compose resolves them, exported values included. On SQL Server
+it also checks the SQL Server settings, and with no terminal attached it needs
+`--accept-sql-server-eula` (PowerShell: `-AcceptSqlServerEula`), which it passes on to start. That
+option is accepted only together with `--start`. Start's other checks, such as a port another
+program holds or a pre-18 `POSTGRES_IMAGE`, still run only after the reset, when start runs.
 
 It removes the database volume (PostgreSQL's or SQL Server's), the ApiSchema volume, the Data
 Standard download cache, PGAdmin's data volume, and every file under `.runtime/` except `.gitkeep`

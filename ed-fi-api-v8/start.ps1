@@ -98,18 +98,20 @@ Assert-KitComposeAvailable
 # DMS-1740 decision 9: everything below is checked against the model Compose resolves under the
 # exact environment `up` will get, and `up` is then pinned to it.
 
-# 1. A fresh checkout gets its .env.
-Initialize-KitEnvFile
-
-# 2. Checks on the process environment, which is exact, and on whether each option can be written,
-#    so nothing is asked before a write that would be refused.
+# 1. Checks on the process environment, which is exact, before anything reads a model or writes.
 Assert-KitSessionOption -Engine $DatabaseEngine -Template $Template
-if ($DatabaseEngine) { Assert-KitEnvSettable -Name 'DATABASE_ENGINE' }
-if ($Template) { Assert-KitEnvSettable -Name 'DATABASE_TEMPLATE' }
 
 $optionValues = @{}
 if ($DatabaseEngine) { $optionValues['DATABASE_ENGINE'] = $DatabaseEngine }
 if ($Template) { $optionValues['DATABASE_TEMPLATE'] = $Template }
+
+# 2. A fresh checkout gets its .env. Its guard against existing volumes reads the model with the
+#    options, so a SQL Server first start needs only SQL Server's settings. Then check that each
+#    option can be written, so nothing is asked before a write that would be refused.
+Initialize-KitEnvFile -Values $optionValues
+if ($DatabaseEngine) { Assert-KitEnvSettable -Name 'DATABASE_ENGINE' }
+if ($Template) { Assert-KitEnvSettable -Name 'DATABASE_TEMPLATE' }
+
 $startHint = if ($DatabaseEngine) { "./start.ps1 -DatabaseEngine $DatabaseEngine" } else { './start.ps1' }
 
 # 3. The candidate model (the options, nothing else added) says whether this is a SQL Server start.
@@ -209,7 +211,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-KitLog ''
 Write-KitLog 'Ed-Fi API v8 pilot kit is up.'
 Write-KitLog ''
-Show-KitUrls -Engine $launch.Engine
+Show-KitUrls -Model $launch
 Write-KitLog ''
 Write-KitLog "Database engine: $($launch.Engine)"
 Write-KitLog "Template in use: $(Get-KitActiveTemplate -Project $launch.Project -Engine $launch.Engine -Fallback $launch.Template)"

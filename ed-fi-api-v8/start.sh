@@ -122,18 +122,20 @@ kit_require_compose
 # DMS-1740 decision 9: everything below is checked against the model Compose resolves under the
 # exact environment `up` will get, and `up` is then pinned to it.
 
-# 1. A fresh checkout gets its .env.
-kit_ensure_env
-
-# 2. Checks on the process environment, which is exact, and on whether each option can be written,
-#    so nothing is asked before a write that would be refused.
+# 1. Checks on the process environment, which is exact, before anything reads a model or writes.
 kit_check_exported_options "$engine" "$template"
-[ -z "$engine" ] || kit_env_check_settable DATABASE_ENGINE
-[ -z "$template" ] || kit_env_check_settable DATABASE_TEMPLATE
 
 option_values=()
 [ -z "$engine" ] || option_values+=("DATABASE_ENGINE=$engine")
 [ -z "$template" ] || option_values+=("DATABASE_TEMPLATE=$template")
+
+# 2. A fresh checkout gets its .env. Its guard against existing volumes reads the model with the
+#    options, so a SQL Server first start needs only SQL Server's settings. Then check that each
+#    option can be written, so nothing is asked before a write that would be refused.
+kit_ensure_env ${option_values[@]+"${option_values[@]}"}
+[ -z "$engine" ] || kit_env_check_settable DATABASE_ENGINE
+[ -z "$template" ] || kit_env_check_settable DATABASE_TEMPLATE
+
 start_hint="./start.sh"
 [ -z "$engine" ] || start_hint="./start.sh --database-engine $engine"
 
@@ -164,6 +166,10 @@ fi
 launch_project="$KIT_MODEL_PROJECT"
 launch_engine="$KIT_MODEL_ENGINE"
 launch_template="$KIT_MODEL_TEMPLATE"
+# The printed URLs come from this model too: step 6 re-reads it and overwrites KIT_MODEL_*.
+launch_origin="$KIT_MODEL_PUBLIC_ORIGIN"
+launch_dms_base="$KIT_MODEL_DMS_PATH_BASE"
+launch_cs_base="$KIT_MODEL_CS_PATH_BASE"
 kit_check_engine_volumes "$launch_project" "$launch_engine" "$start_hint"
 if [ "$launch_engine" = mssql ]; then
     kit_check_mssql_required
@@ -235,7 +241,7 @@ fi
 kit_log ""
 kit_log "Ed-Fi API v8 pilot kit is up."
 kit_log ""
-kit_print_urls "$launch_engine"
+kit_print_urls "$launch_engine" "$launch_origin" "$launch_dms_base" "$launch_cs_base"
 kit_log ""
 kit_log "Database engine: $launch_engine"
 kit_log "Template in use: $(kit_current_template "$launch_project" "$launch_engine" "$launch_template")"

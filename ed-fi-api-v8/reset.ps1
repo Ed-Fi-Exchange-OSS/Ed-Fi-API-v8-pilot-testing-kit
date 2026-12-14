@@ -28,8 +28,10 @@
     changes nothing and exits non-zero.
 
     With -Start, it first makes these checks, which start.ps1 would also make, and stops before
-    anything is deleted if one fails, so a reset never leaves a start it can already tell would fail:
+    anything is deleted if one fails:
       - DATABASE_ENGINE must not be set but empty in this session;
+      - HTTPS_PORT and PUBLIC_ORIGIN, as Compose resolves them (.env plus session values), must
+        agree: PUBLIC_ORIGIN carries HTTPS_PORT's port (none, or :443, for 443);
       - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
         MSSQL_SA_PASSWORD must be set and the password usable, and with input redirected (no one to
         ask about the SQL Server license), -AcceptSqlServerEula is needed.
@@ -100,19 +102,23 @@ if ($Start) {
 $model = Get-KitComposeModel
 $project = $model.Project
 
-# With -Start on SQL Server, what start would refuse is refused here, before anything is deleted:
-# start's own checks of the SQL Server settings, and its license gate when no terminal can answer it
-# (the same [Console]::IsInputRedirected test Confirm-KitSqlServerLicense makes). With a terminal,
-# start asks.
-if ($Start -and $model.Engine -ceq 'mssql') {
-    Write-KitLog '-Start on SQL Server: checking what start.ps1 needs before deleting anything.'
-    Assert-KitSqlServerRequired -Model $model
-    if (-not $AcceptSqlServerEula -and [Console]::IsInputRedirected) {
-        Stop-KitWithError ('-Start would run start.ps1 on SQL Server, which needs you to accept the SQL ' +
-            'Server license terms, and there is no terminal to ask. Read them at ' +
-            "$script:KitSqlServerLicenseUrl and re-run with -Start -AcceptSqlServerEula to accept. " +
-            'Nothing was changed.')
+# With -Start, what start would refuse on configuration alone is refused here, before anything is
+# deleted, with start's own checks on this model: on SQL Server, the SQL Server settings and the
+# license gate when no terminal can answer it (the same [Console]::IsInputRedirected test
+# Confirm-KitSqlServerLicense makes; with a terminal, start asks); on either engine, HTTPS_PORT
+# against PUBLIC_ORIGIN.
+if ($Start) {
+    Write-KitLog '-Start: checking what start.ps1 needs before deleting anything.'
+    if ($model.Engine -ceq 'mssql') {
+        Assert-KitSqlServerRequired -Model $model
+        if (-not $AcceptSqlServerEula -and [Console]::IsInputRedirected) {
+            Stop-KitWithError ('-Start would run start.ps1 on SQL Server, which needs you to accept ' +
+                'the SQL Server license terms, and there is no terminal to ask. Read them at ' +
+                "$script:KitSqlServerLicenseUrl and re-run with -Start -AcceptSqlServerEula to " +
+                'accept. Nothing was changed.')
+        }
     }
+    Assert-KitPublicOrigin -Model $model
 }
 
 if (-not $Force) {

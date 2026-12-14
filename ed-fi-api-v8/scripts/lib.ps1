@@ -61,8 +61,10 @@ Public API (everything else here is a private helper, prefixed with an underscor
     (Assert-KitEngineVolume, Remove-KitEngineVolume, Assert-KitDatabaseVolume and
     Initialize-KitEnvFile are also fatal if Docker can't list the project's volumes: none of them
     reads that as "none".)
-    Initialize-KitEnvFile                create .env from .env.example with generated secrets if it
-                                          doesn't exist; otherwise
+    Initialize-KitEnvFile [-Values H]    create .env from .env.example with generated secrets if it
+                                          doesn't exist (the values in H, such as start's
+                                          DATABASE_ENGINE option, apply to the model read that
+                                          guards existing volumes); otherwise
                                           warn (by name) about any variable in .env.example that .env
                                           is missing. Never modifies an existing .env value, and never
                                           prints a secret value or the template default of a secret.
@@ -85,8 +87,8 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Show-KitUpFailure -UpOutput L        the full startup-failure report: Compose's own error
                                           lines, each failing service with its recent logs, and the
                                           inspect commands
-    Show-KitUrls -Engine E               the kit's participant-facing URLs, from .env (pgAdmin only on
-                                          PostgreSQL)
+    Show-KitUrls -Model M                the kit's participant-facing URLs, from the launch model M
+                                          (pgAdmin only on PostgreSQL)
     Get-KitActiveTemplate -Project P -Engine E -Fallback F
                                           the template marker row from the database, falling back to
                                           F if the query fails or returns nothing valid
@@ -526,6 +528,9 @@ function Get-KitModelPortField {
 #   HttpPort             nginx's published host port for 80 (HTTP_PORT)
 #   NginxAddress         the host address nginx publishes them on (BIND_ADDRESS)
 #   PublicOrigin         PUBLIC_ORIGIN of the init-bootstrap service
+#   DmsPathBase          DMS_PATH_BASE of the init-bootstrap service (the path base written into the
+#                        bootstrap credential file)
+#   CsPathBase           CONFIGURATION_SERVICE_PATH_BASE of the nginx service
 #   MssqlBaseImageSet    db's MSSQL_BASE_IMAGE build arg is non-empty
 #   SqlcmdPinsSet        init-identity's SQLCMD_VERSION and SQLCMD_SHA256 build args (the go-sqlcmd
 #                        pins of a SQL Server tools build) are both non-empty
@@ -573,6 +578,7 @@ function Get-KitComposeModel {
     $saPassword = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD')
     $identityBuildArgs = @('services', 'init-identity', 'build', 'args')
     $bootstrapEnvironment = @('services', 'init-bootstrap', 'environment')
+    $nginxEnvironment = @('services', 'nginx', 'environment')
     $sqlcmdPinsSet = [bool](Get-KitMapValue $model ($identityBuildArgs + 'SQLCMD_VERSION')) -and
         [bool](Get-KitMapValue $model ($identityBuildArgs + 'SQLCMD_SHA256'))
     $result = [pscustomobject]@{
@@ -585,6 +591,8 @@ function Get-KitComposeModel {
         HttpPort           = Get-KitModelPortField -Map $model -Service 'nginx' -Target '80' -Key 'published'
         NginxAddress       = Get-KitModelPortField -Map $model -Service 'nginx' -Target '443' -Key 'host_ip'
         PublicOrigin       = Get-KitMapValue $model ($bootstrapEnvironment + 'PUBLIC_ORIGIN')
+        DmsPathBase        = Get-KitMapValue $model ($bootstrapEnvironment + 'DMS_PATH_BASE')
+        CsPathBase         = Get-KitMapValue $model ($nginxEnvironment + 'CONFIGURATION_SERVICE_PATH_BASE')
         MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
         SqlcmdPinsSet      = $sqlcmdPinsSet
         MssqlSaPasswordSet = [bool]$saPassword
@@ -829,7 +837,11 @@ function Get-KitSecretKeys {
     }
 }
 
+# Initialize-KitEnvFile [-Values H] -- see the public API comment above. H goes to the
+# Get-KitComposeModel call of a missing .env only, so that start's options decide which engine's
+# settings Compose requires there (a SQL Server start never needs PostgreSQL's).
 function Initialize-KitEnvFile {
+    param([hashtable] $Values = @{})
     $envFile = Get-KitEnvFile
     $exampleFile = Join-Path $script:KitDir '.env.example'
     if (-not (Test-Path -LiteralPath $exampleFile)) {
@@ -841,7 +853,7 @@ function Initialize-KitEnvFile {
         # keys, so refuse rather than generate them. Nothing is deleted here. With .env missing,
         # Get-KitComposeModel reads .env.example under this session's environment, so Compose applies
         # its own precedence and normalization (KIT_PROJECT_NAME=PilotA is project pilota).
-        $model = Get-KitComposeModel
+        $model = Get-KitComposeModel -Values $Values
         $volumes = @(Get-KitExistingVolumes -Project $model.Project)
         if ($volumes.Count -gt 0) {
             Stop-KitWithError (".env is missing, but this kit's Docker volumes already exist: " +
@@ -1279,11 +1291,16 @@ function Show-KitUpFailure {
 # Success output
 # ------------------------------------------------------------------------------------------------
 
+# Show-KitUrls -Model M -- the participant-facing URLs, from the launch model M
+# (Get-KitComposeModel): as Compose resolves PublicOrigin, DmsPathBase and CsPathBase, they are what
+# the stack serves and what the bootstrap credential file holds (raw .env text can be quoted,
+# commented or overridden).
 function Show-KitUrls {
-    param([Parameter(Mandatory)][string] $Engine)
-    $origin = Get-KitEnvValue -Name 'PUBLIC_ORIGIN' -Default 'https://localhost'
-    $dmsBase = Get-KitEnvValue -Name 'DMS_PATH_BASE' -Default 'api'
-    $cmsBase = Get-KitEnvValue -Name 'CONFIGURATION_SERVICE_PATH_BASE' -Default 'config'
+    param([Parameter(Mandatory)] $Model)
+    $origin = "$($Model.PublicOrigin)"
+    $dmsBase = "$($Model.DmsPathBase)"
+    $cmsBase = "$($Model.CsPathBase)"
+    $Engine = "$($Model.Engine)"
     Write-KitLog "  API / Discovery:  $origin/$dmsBase"
     Write-KitLog "  Token endpoint:   $origin/$dmsBase/oauth/token"
     Write-KitLog "  CS config:       $origin/$cmsBase"

@@ -57,8 +57,10 @@
 #                                     before 18 or the db-data volume still holds a pre-18 cluster
 #   (kit_check_engine_volumes, kit_remove_engine_volumes, kit_check_db_volume and kit_ensure_env
 #   also kit_die if Docker can't list the project's volumes: none of them reads that as "none".)
-#   kit_ensure_env                   create .env from .env.example with generated secrets if it
-#                                     doesn't exist; otherwise warn
+#   kit_ensure_env [NAME=value ...]  create .env from .env.example with generated secrets if it
+#                                     doesn't exist (the given values, such as start's
+#                                     DATABASE_ENGINE option, apply to the model read that guards
+#                                     existing volumes); otherwise warn
 #                                     (by name) about any variable in .env.example that .env is
 #                                     missing. Never modifies an existing .env value, and never prints
 #                                     a secret value or the template default of a secret.
@@ -81,8 +83,9 @@
 #                                     the full startup-failure report: Compose's own error lines,
 #                                     each failing service with its recent logs, and the inspect
 #                                     commands
-#   kit_print_urls <engine>          the kit's participant-facing URLs, from .env (pgAdmin only on
-#                                     PostgreSQL)
+#   kit_print_urls <engine> <origin> <dms-path-base> <cs-path-base>
+#                                     the kit's participant-facing URLs, from the values given
+#                                     (the launch model's; pgAdmin only on PostgreSQL)
 #   kit_current_template <project> <engine> <fallback>
 #                                     the template marker row from the database, falling back to
 #                                     <fallback> if the query fails or returns nothing valid
@@ -499,6 +502,9 @@ _kit_mssql_password_usable() {
 #   KIT_MODEL_HTTP_PORT              nginx's published host port for 80 (HTTP_PORT)
 #   KIT_MODEL_NGINX_ADDRESS          the host address nginx publishes them on (BIND_ADDRESS)
 #   KIT_MODEL_PUBLIC_ORIGIN          PUBLIC_ORIGIN of the init-bootstrap service
+#   KIT_MODEL_DMS_PATH_BASE          DMS_PATH_BASE of the init-bootstrap service (the path base
+#                                    written into the bootstrap credential file)
+#   KIT_MODEL_CS_PATH_BASE           CONFIGURATION_SERVICE_PATH_BASE of the nginx service
 #   KIT_MODEL_MSSQL_BASE_IMAGE_SET   true/false: db's MSSQL_BASE_IMAGE build arg is non-empty
 #   KIT_MODEL_SQLCMD_PINS_SET        true/false: init-identity's SQLCMD_VERSION and SQLCMD_SHA256
 #                                    build args (the go-sqlcmd pins of a SQL Server tools build) are
@@ -551,6 +557,10 @@ kit_compose_model() {
     KIT_MODEL_HTTP_PORT=$(_kit_model_port "$model" nginx 80 published)
     KIT_MODEL_NGINX_ADDRESS=$(_kit_model_port "$model" nginx 443 host_ip)
     KIT_MODEL_PUBLIC_ORIGIN=$(_kit_model_field "$model" init-bootstrap 6 PUBLIC_ORIGIN)
+    # shellcheck disable=SC2034  # read by start.sh, for kit_print_urls
+    KIT_MODEL_DMS_PATH_BASE=$(_kit_model_field "$model" init-bootstrap 6 DMS_PATH_BASE)
+    # shellcheck disable=SC2034  # read by start.sh, for kit_print_urls
+    KIT_MODEL_CS_PATH_BASE=$(_kit_model_field "$model" nginx 6 CONFIGURATION_SERVICE_PATH_BASE)
     KIT_MODEL_MSSQL_BASE_IMAGE_SET=false
     [ -n "$(_kit_model_field "$model" db 8 MSSQL_BASE_IMAGE)" ] && KIT_MODEL_MSSQL_BASE_IMAGE_SET=true
     KIT_MODEL_SQLCMD_PINS_SET=false
@@ -761,7 +771,10 @@ _kit_secret_keys() {
     ' "$1"
 }
 
-# kit_ensure_env -- see the public API comment above.
+# kit_ensure_env [NAME=value ...] -- see the public API comment above. The values go to the
+# kit_compose_model call of a missing .env only, so that start's options decide which engine's
+# settings Compose requires there (a SQL Server start never needs PostgreSQL's).
+# shellcheck disable=SC2120  # the values are optional; reset passes none
 kit_ensure_env() {
     local env_file example_file line key missing default_line volumes secret_keys
     local pg_pw svc_secret ro_secret admin_secret db_key id_key pgadmin_pw mssql_pw
@@ -774,7 +787,7 @@ kit_ensure_env() {
         # keys, so refuse rather than generate them. Nothing is deleted here. With .env missing,
         # kit_compose_model reads .env.example under this shell's environment, so Compose applies its
         # own precedence and normalization (an exported KIT_PROJECT_NAME=PilotA is project pilota).
-        kit_compose_model
+        kit_compose_model "$@"
         _kit_existing_volumes "$KIT_MODEL_PROJECT"
         volumes=$(printf '%s' "$KIT_EXISTING_VOLUMES" | tr '\n' ' ')
         if [ -n "$volumes" ]; then
@@ -1205,11 +1218,12 @@ kit_show_up_failure() {
 # Success output
 # ----------------------------------------------------------------------------------------------
 
+# kit_print_urls <engine> <origin> <dms-path-base> <cs-path-base> -- the participant-facing URLs.
+# Pass the launch model's KIT_MODEL_PUBLIC_ORIGIN, KIT_MODEL_DMS_PATH_BASE and
+# KIT_MODEL_CS_PATH_BASE: as Compose resolves them, they are what the stack serves and what the
+# bootstrap credential file holds (raw .env text can be quoted, commented or overridden).
 kit_print_urls() {
-    local engine="$1" origin dms_base cs_base
-    origin=$(kit_env_get PUBLIC_ORIGIN "https://localhost")
-    dms_base=$(kit_env_get DMS_PATH_BASE "api")
-    cs_base=$(kit_env_get CONFIGURATION_SERVICE_PATH_BASE "config")
+    local engine="$1" origin="$2" dms_base="$3" cs_base="$4"
     kit_log "  API / Discovery:  $origin/$dms_base"
     kit_log "  Token endpoint:   $origin/$dms_base/oauth/token"
     kit_log "  CS config:       $origin/$cs_base"
