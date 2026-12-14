@@ -38,8 +38,12 @@ Public API (everything else here is a private helper, prefixed with an underscor
     New-KitBase64Key [-Bytes N]          base64 of N (default 32) cryptographically random bytes
     Get-KitComposeModel [-Values H]      read Compose's resolved model (with the per-call values in
                                           hashtable H) into an object with Project, Engine, Template,
-                                          DbPort, MssqlBaseImageSet, SqlcmdPinsSet, MssqlSaPasswordSet and
-                                          MssqlSaPasswordOk; fatal on an invalid field
+                                          DbPort, DbImage, HttpsPort, HttpPort, NginxAddress,
+                                          PublicOrigin, MssqlBaseImageSet, SqlcmdPinsSet,
+                                          MssqlSaPasswordSet and MssqlSaPasswordOk; fatal on an
+                                          invalid field
+    (The checks below that take -Model read every value they check from it, never from .env
+    directly.)
     Assert-KitSessionOption -Engine E -Template T
                                           fatal on an exported empty DATABASE_ENGINE, or an option
                                           whose variable is exported with a different value
@@ -52,7 +56,7 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           show the license link and ask; fatal unless accepted
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
                                           left after `down -v`
-    Assert-KitDatabaseVolume -Project P  error, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
+    Assert-KitDatabaseVolume -Model M    error, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
                                           before 18 or the db-data volume still holds a pre-18 cluster
     (Assert-KitEngineVolume, Remove-KitEngineVolume, Assert-KitDatabaseVolume and
     Initialize-KitEnvFile are also fatal if Docker can't list the project's volumes: none of them
@@ -64,9 +68,8 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           prints a secret value or the template default of a secret.
                                           Refuses (error) to generate new secrets if .env is missing
                                           but this kit's Docker volumes still exist.
-    Assert-KitPublicOrigin               error unless PUBLIC_ORIGIN's port matches HTTPS_PORT
-    Assert-KitPortsFree -Project P -Engine E -DbPort N
-                                          error if HTTPS_PORT, HTTP_PORT, or the database port
+    Assert-KitPublicOrigin -Model M      error unless PUBLIC_ORIGIN's port matches HTTPS_PORT
+    Assert-KitPortsFree -Model M         error if HTTPS_PORT, HTTP_PORT, or the database port
                                           (POSTGRES_PORT or MSSQL_PORT) already accepts connections
                                           (unless the kit's own nginx/db is running); names the .env
                                           variables to change
@@ -438,8 +441,9 @@ function New-KitBase64Key {
 # Compose's resolved model (DMS-1740 decision 9)
 # ------------------------------------------------------------------------------------------------
 
-# The project, the database engine and the database port decide what reset deletes, which engine's
-# checks run, and which port is probed. They are read from Compose's own resolved model, never from
+# The project, the database engine, the published ports and addresses, PUBLIC_ORIGIN and the
+# PostgreSQL image decide what reset deletes, which engine's checks run, which ports are probed and
+# whether start goes ahead. They are read from Compose's own resolved model, never from
 # .env directly: Compose's dotenv syntax (export, quotes, NAME: value, multiline quoted values,
 # interpolation, and exported variables winning) is wider than any re-implementation here.
 
@@ -495,6 +499,20 @@ function Get-KitMapValue {
     return "$node"
 }
 
+# Get-KitModelPortField -Map M -Service S -Target T -Key K -- K (published, host_ip, ...) of the entry
+# in S's ports list whose container port is T, from ConvertFrom-Json -AsHashtable output of
+# `docker compose config`; '' if there is no such entry. lib.sh's _kit_model_port does the same.
+function Get-KitModelPortField {
+    param($Map, [string] $Service, [string] $Target, [string] $Key)
+    for ($i = 0; ; $i++) {
+        $entryTarget = Get-KitMapValue -Map $Map -Path @('services', $Service, 'ports', "$i", 'target')
+        if ($entryTarget -eq '') { return '' }
+        if ($entryTarget -eq $Target) {
+            return Get-KitMapValue -Map $Map -Path @('services', $Service, 'ports', "$i", $Key)
+        }
+    }
+}
+
 # Get-KitComposeModel [-Values H] -- reads Compose's resolved model, from $KitDir, in this process's
 # environment plus the per-call values in hashtable H (which outrank .env, even inside .env
 # interpolation; a $null value removes that variable for this read only), and returns an object
@@ -503,6 +521,11 @@ function Get-KitMapValue {
 #   Engine               AppSettings__Datastore of the config service
 #   Template             DATABASE_TEMPLATE of the init-template service
 #   DbPort               the db service's published host port
+#   DbImage              the db service's image (POSTGRES_IMAGE on PostgreSQL)
+#   HttpsPort            nginx's published host port for 443 (HTTPS_PORT)
+#   HttpPort             nginx's published host port for 80 (HTTP_PORT)
+#   NginxAddress         the host address nginx publishes them on (BIND_ADDRESS)
+#   PublicOrigin         PUBLIC_ORIGIN of the init-bootstrap service
 #   MssqlBaseImageSet    db's MSSQL_BASE_IMAGE build arg is non-empty
 #   SqlcmdPinsSet        init-identity's SQLCMD_VERSION and SQLCMD_SHA256 build args (the go-sqlcmd
 #                        pins of a SQL Server tools build) are both non-empty
@@ -549,6 +572,7 @@ function Get-KitComposeModel {
 
     $saPassword = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD')
     $identityBuildArgs = @('services', 'init-identity', 'build', 'args')
+    $bootstrapEnvironment = @('services', 'init-bootstrap', 'environment')
     $sqlcmdPinsSet = [bool](Get-KitMapValue $model ($identityBuildArgs + 'SQLCMD_VERSION')) -and
         [bool](Get-KitMapValue $model ($identityBuildArgs + 'SQLCMD_SHA256'))
     $result = [pscustomobject]@{
@@ -556,6 +580,11 @@ function Get-KitComposeModel {
         Engine             = Get-KitMapValue $model @('services', 'config', 'environment', 'AppSettings__Datastore')
         Template           = Get-KitMapValue $model @('services', 'init-template', 'environment', 'DATABASE_TEMPLATE')
         DbPort             = Get-KitMapValue $model @('services', 'db', 'ports', '0', 'published')
+        DbImage            = Get-KitMapValue $model @('services', 'db', 'image')
+        HttpsPort          = Get-KitModelPortField -Map $model -Service 'nginx' -Target '443' -Key 'published'
+        HttpPort           = Get-KitModelPortField -Map $model -Service 'nginx' -Target '80' -Key 'published'
+        NginxAddress       = Get-KitModelPortField -Map $model -Service 'nginx' -Target '443' -Key 'host_ip'
+        PublicOrigin       = Get-KitMapValue $model ($bootstrapEnvironment + 'PUBLIC_ORIGIN')
         MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
         SqlcmdPinsSet      = $sqlcmdPinsSet
         MssqlSaPasswordSet = [bool]$saPassword
@@ -749,13 +778,15 @@ function Get-KitExistingVolumes {
 # /var/lib/postgresql/data. Changing the image does not migrate anything: an 18 container on a
 # volume holding a pre-18 cluster (PG_VERSION at the volume root) would silently initialize a second,
 # empty cluster, and a pre-18 image on the new mount would not persist its data in db-data. So stop
-# here, before `up` can recreate the db container. Nothing is changed or deleted.
+# here, before `up` can recreate the db container. Nothing is changed or deleted. -Model is a
+# PostgreSQL model from Get-KitComposeModel: the project and image are its own.
 function Assert-KitDatabaseVolume {
-    param([Parameter(Mandatory)][string] $Project)
-    $image = Get-KitEnvValue -Name 'POSTGRES_IMAGE'
+    param([Parameter(Mandatory)] $Model)
+    $Project = $Model.Project
+    $image = $Model.DbImage
     if (-not $image) { return } # Compose reports the missing variable itself
     if ($image -match '^(\S*/)?postgres:(\d+)' -and [int]$Matches[2] -lt 18) {
-        Stop-KitWithError ("POSTGRES_IMAGE in $(Get-KitEnvFile) pins PostgreSQL $($Matches[2]) ($image), " +
+        Stop-KitWithError ("POSTGRES_IMAGE pins PostgreSQL $($Matches[2]) ($image), " +
             'but this kit mounts the database volume for PostgreSQL 18 and later, so the data would ' +
             'not be kept. This looks like a beta1 .env, which also pins a beta1 DMS_IMAGE. Delete .env ' +
             'and run ./reset.ps1 -Force, then see ' +
@@ -882,10 +913,12 @@ function Initialize-KitEnvFile {
 
 # Assert-KitPublicOrigin -- PUBLIC_ORIGIN must carry the same port as HTTPS_PORT (none, or :443, for
 # 443). Otherwise the printed URLs, the saved credential files, and the CORS origins all point at
-# the wrong port.
+# the wrong port. Both values come from -Model (Get-KitComposeModel), as Compose resolves them (quotes,
+# inline comments, defaults and session values included).
 function Assert-KitPublicOrigin {
-    $port = Get-KitEnvValue -Name 'HTTPS_PORT' -Default '443'
-    $origin = Get-KitEnvValue -Name 'PUBLIC_ORIGIN' -Default 'https://localhost'
+    param([Parameter(Mandatory)] $Model)
+    $port = "$($Model.HttpsPort)"
+    $origin = "$($Model.PublicOrigin)"
     $trimmed = $origin.TrimEnd('/')
     $base = $trimmed
     $effective = '443'
@@ -927,30 +960,27 @@ function Test-KitPortInUse {
 # compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
 # interface is not detected; Compose then reports it.
 #
-# The database port is the one Compose resolved for db (Get-KitComposeModel), so an exported or
-# interpolated value is the one probed; its variable is POSTGRES_PORT or MSSQL_PORT by engine.
+# The project, the ports and the NGINX address come from -Model (Get-KitComposeModel), as Compose
+# resolved them (session and interpolated values included), so what is probed is what `up` binds. The
+# database port's variable is POSTGRES_PORT or MSSQL_PORT by engine.
 function Assert-KitPortsFree {
-    param(
-        [Parameter(Mandatory)][string] $Project,
-        [Parameter(Mandatory)][string] $Engine,
-        [Parameter(Mandatory)][string] $DbPort
-    )
-    $bind = Get-KitEnvValue -Name 'BIND_ADDRESS' -Default '127.0.0.1'
-    $nginxHost = if ($bind -in @('', '0.0.0.0', '::')) { '127.0.0.1' } else { $bind }
-    $dbVar = if ($Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
+    param([Parameter(Mandatory)] $Model)
+    $nginxHost = "$($Model.NginxAddress)"
+    if ($nginxHost -in @('', '0.0.0.0', '::')) { $nginxHost = '127.0.0.1' }
+    $dbVar = if ($Model.Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
     $checks = @(
-        @{ Name = 'HTTPS_PORT'; Port = (Get-KitEnvValue -Name 'HTTPS_PORT' -Default '443'); Service = 'nginx'
-            Address = $nginxHost },
-        @{ Name = 'HTTP_PORT'; Port = (Get-KitEnvValue -Name 'HTTP_PORT' -Default '80'); Service = 'nginx'
-            Address = $nginxHost },
-        @{ Name = $dbVar; Port = $DbPort; Service = 'db'; Address = '127.0.0.1' }
+        @{ Name = 'HTTPS_PORT'; Port = "$($Model.HttpsPort)"; Service = 'nginx'; Address = $nginxHost },
+        @{ Name = 'HTTP_PORT'; Port = "$($Model.HttpPort)"; Service = 'nginx'; Address = $nginxHost },
+        @{ Name = $dbVar; Port = "$($Model.DbPort)"; Service = 'db'; Address = '127.0.0.1' }
     )
     $conflicts = @()
     foreach ($check in $checks) {
         $port = $check.Port
-        if (Test-KitStackRunning -Service $check.Service -Project $Project) { continue }
-        $portNumber = 0
-        if (-not [int]::TryParse($port, [ref] $portNumber)) { continue }
+        if ($port -notmatch '^[0-9]+$') {
+            Stop-KitWithError "$($check.Name) must be a port number; Compose resolved '$port'."
+        }
+        if (Test-KitStackRunning -Service $check.Service -Project $Model.Project) { continue }
+        $portNumber = [int]$port
         if (Test-KitPortInUse -Address $check.Address -Port $portNumber) {
             $conflicts += "$($check.Name)=$port (on $($check.Address))"
         }

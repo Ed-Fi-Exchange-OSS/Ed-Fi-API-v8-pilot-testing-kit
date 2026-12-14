@@ -152,7 +152,9 @@ if [ "$candidate_engine" = mssql ]; then
     launch_values+=("MSSQL_ACCEPT_EULA=Y")
 fi
 
-# 5. The launch model: exactly what `up` will resolve.
+# 5. The launch model: exactly what `up` will resolve. Every check through kit_check_ports reads it
+#    (kit_check_mssql_required, kit_check_db_volume, kit_check_public_origin and kit_check_ports
+#    take their values from it), so no model is read again before they run.
 kit_compose_model ${launch_values[@]+"${launch_values[@]}"}
 if [ "$KIT_MODEL_ENGINE" != "$candidate_engine" ]; then
     kit_die "The database engine depends on accepting the SQL Server license: Compose resolves" \
@@ -166,10 +168,10 @@ kit_check_engine_volumes "$launch_project" "$launch_engine" "$start_hint"
 if [ "$launch_engine" = mssql ]; then
     kit_check_mssql_required
 else
-    kit_check_db_volume "$launch_project"
+    kit_check_db_volume
 fi
 kit_check_public_origin
-kit_check_ports "$launch_project" "$launch_engine" "$KIT_MODEL_DB_PORT"
+kit_check_ports
 
 # 6. Write the options, then re-read the model with no per-call values and without any
 #    MSSQL_ACCEPT_EULA: what the other wrappers and raw `docker compose` will resolve, in any shell,

@@ -33,9 +33,13 @@
 #   kit_compose_model [NAME=value...]
 #                                     read Compose's resolved model (with the given per-call values)
 #                                     into KIT_MODEL_PROJECT, KIT_MODEL_ENGINE, KIT_MODEL_TEMPLATE,
-#                                     KIT_MODEL_DB_PORT, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
+#                                     KIT_MODEL_DB_PORT, KIT_MODEL_DB_IMAGE, KIT_MODEL_HTTPS_PORT,
+#                                     KIT_MODEL_HTTP_PORT, KIT_MODEL_NGINX_ADDRESS,
+#                                     KIT_MODEL_PUBLIC_ORIGIN, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
 #                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_MSSQL_SA_PASSWORD_SET and
 #                                     KIT_MODEL_MSSQL_SA_PASSWORD_OK; kit_die on an invalid field
+#   (The checks below that take no project or engine read them, and every value they check, from
+#   the last kit_compose_model, never from .env directly.)
 #   kit_check_exported_options <engine-option> <template-option>
 #                                     kit_die on an exported empty DATABASE_ENGINE, or an option whose
 #                                     variable is exported with a different value
@@ -49,7 +53,7 @@
 #   kit_remove_engine_volumes <project>
 #                                     remove any db-data, mssql-data or pgadmin-data volume of
 #                                     <project> left after `down -v`
-#   kit_check_db_volume <project>    kit_die, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
+#   kit_check_db_volume              kit_die, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
 #                                     before 18 or the db-data volume still holds a pre-18 cluster
 #   (kit_check_engine_volumes, kit_remove_engine_volumes, kit_check_db_volume and kit_ensure_env
 #   also kit_die if Docker can't list the project's volumes: none of them reads that as "none".)
@@ -61,8 +65,7 @@
 #                                     Refuses (kit_die) to generate new secrets if .env is missing
 #                                     but this kit's Docker volumes still exist.
 #   kit_check_public_origin          kit_die unless PUBLIC_ORIGIN's port matches HTTPS_PORT
-#   kit_check_ports <project> <engine> <db-port>
-#                                     kit_die if HTTPS_PORT, HTTP_PORT, or the database port
+#   kit_check_ports                  kit_die if HTTPS_PORT, HTTP_PORT, or the database port
 #                                     (POSTGRES_PORT or MSSQL_PORT) already accepts connections
 #                                     (unless the kit's own nginx/db is running); names the .env
 #                                     variables to change
@@ -376,8 +379,9 @@ kit_generate_secret() {
 # Compose's resolved model (DMS-1740 decision 9)
 # ----------------------------------------------------------------------------------------------
 
-# The project, the database engine and the database port decide what reset deletes, which engine's
-# checks run, and which port is probed. They are read from Compose's own resolved model, never from
+# The project, the database engine, the published ports and addresses, PUBLIC_ORIGIN and the
+# PostgreSQL image decide what reset deletes, which engine's checks run, which ports are probed and
+# whether start goes ahead. They are read from Compose's own resolved model, never from
 # .env directly: Compose's dotenv syntax (export, quotes, NAME: value, multiline quoted values,
 # interpolation, and exported variables winning) is wider than any re-implementation here.
 
@@ -412,6 +416,36 @@ _kit_model_field() {
             if (raw == "" && (v ~ /^".*"$/ || v ~ /^\047.*\047$/)) v = substr(v, 2, length(v) - 2)
             print v
         }
+    '
+}
+
+# _kit_model_port <yaml> <service> <target> <key> -- <key> (published, host_ip, ...) of the entry in
+# <service>'s `ports:` list whose container port is <target>, in `docker compose config` YAML, with one
+# pair of surrounding quotes removed; nothing if there is no such entry. Compose writes each entry as
+# "      - <first key>: ..." followed by its other keys 8 spaces in.
+_kit_model_port() {
+    printf '%s\n' "$1" | awk -v svc="$2" -v want="$3" -v key="$4" '
+        function take(s, k, val) {
+            k = s
+            sub(/:.*/, "", k)
+            val = s
+            sub(/^[^:]*:[ ]*/, "", val)
+            if (val ~ /^".*"$/ || val ~ /^\047.*\047$/) val = substr(val, 2, length(val) - 2)
+            if (k == "target") t = val
+            if (k == key) v = val
+        }
+        function flush() {
+            if (t == want && !found) { out = v; found = 1 }
+            t = ""
+            v = ""
+        }
+        /^[^ ]/ || /^  [^ ]/ { if (inports) flush(); inports = 0; insvc = ($0 == "  " svc ":"); next }
+        !insvc { next }
+        /^    [^ ]/ { if (inports) flush(); inports = ($0 == "    ports:"); next }
+        !inports { next }
+        /^      - / { flush(); take(substr($0, 9)); next }
+        /^        [^ ]/ { take(substr($0, 9)); next }
+        END { if (inports) flush(); if (found) print out }
     '
 }
 
@@ -460,6 +494,11 @@ _kit_mssql_password_usable() {
 #   KIT_MODEL_ENGINE                 AppSettings__Datastore of the config service
 #   KIT_MODEL_TEMPLATE               DATABASE_TEMPLATE of the init-template service
 #   KIT_MODEL_DB_PORT                the db service's published host port
+#   KIT_MODEL_DB_IMAGE               the db service's image (POSTGRES_IMAGE on PostgreSQL)
+#   KIT_MODEL_HTTPS_PORT             nginx's published host port for 443 (HTTPS_PORT)
+#   KIT_MODEL_HTTP_PORT              nginx's published host port for 80 (HTTP_PORT)
+#   KIT_MODEL_NGINX_ADDRESS          the host address nginx publishes them on (BIND_ADDRESS)
+#   KIT_MODEL_PUBLIC_ORIGIN          PUBLIC_ORIGIN of the init-bootstrap service
 #   KIT_MODEL_MSSQL_BASE_IMAGE_SET   true/false: db's MSSQL_BASE_IMAGE build arg is non-empty
 #   KIT_MODEL_SQLCMD_PINS_SET        true/false: init-identity's SQLCMD_VERSION and SQLCMD_SHA256
 #                                    build args (the go-sqlcmd pins of a SQL Server tools build) are
@@ -507,6 +546,11 @@ kit_compose_model() {
     KIT_MODEL_ENGINE=$(_kit_model_field "$model" config 6 AppSettings__Datastore)
     KIT_MODEL_TEMPLATE=$(_kit_model_field "$model" init-template 6 DATABASE_TEMPLATE)
     KIT_MODEL_DB_PORT=$(_kit_model_field "$model" db 8 published)
+    KIT_MODEL_DB_IMAGE=$(_kit_model_field "$model" db 4 image)
+    KIT_MODEL_HTTPS_PORT=$(_kit_model_port "$model" nginx 443 published)
+    KIT_MODEL_HTTP_PORT=$(_kit_model_port "$model" nginx 80 published)
+    KIT_MODEL_NGINX_ADDRESS=$(_kit_model_port "$model" nginx 443 host_ip)
+    KIT_MODEL_PUBLIC_ORIGIN=$(_kit_model_field "$model" init-bootstrap 6 PUBLIC_ORIGIN)
     KIT_MODEL_MSSQL_BASE_IMAGE_SET=false
     [ -n "$(_kit_model_field "$model" db 8 MSSQL_BASE_IMAGE)" ] && KIT_MODEL_MSSQL_BASE_IMAGE_SET=true
     KIT_MODEL_SQLCMD_PINS_SET=false
@@ -676,14 +720,14 @@ _kit_existing_volumes() {
 # /var/lib/postgresql/data. Changing the image does not migrate anything: an 18 container on a
 # volume holding a pre-18 cluster (PG_VERSION at the volume root) would silently initialize a second,
 # empty cluster, and a pre-18 image on the new mount would not persist its data in db-data. So stop
-# here, before `up` can recreate the db container. Nothing is changed or deleted.
+# here, before `up` can recreate the db container. Nothing is changed or deleted. Call it after
+# kit_compose_model on a PostgreSQL model: the project and image are the model's.
 kit_check_db_volume() {
-    local project="$1" image major volume pg_version
-    image=$(kit_env_get POSTGRES_IMAGE "")
+    local project="$KIT_MODEL_PROJECT" image="$KIT_MODEL_DB_IMAGE" major volume pg_version
     [ -n "$image" ] || return 0 # Compose reports the missing variable itself
     major=$(printf '%s' "$image" | sed -nE 's/^([^ ]*\/)?postgres:([0-9]+).*/\2/p')
     if [ -n "$major" ] && [ "$major" -lt 18 ]; then
-        kit_die "POSTGRES_IMAGE in $(_kit_env_file) pins PostgreSQL $major ($image), but this kit mounts" \
+        kit_die "POSTGRES_IMAGE pins PostgreSQL $major ($image), but this kit mounts" \
             "the database volume for PostgreSQL 18 and later, so the data would not be kept. This looks" \
             "like a beta1 .env, which also pins a beta1 DMS_IMAGE. Delete .env and run ./reset.sh --force, then" \
             "see 'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed."
@@ -808,11 +852,11 @@ kit_ensure_env() {
 
 # kit_check_public_origin -- PUBLIC_ORIGIN must carry the same port as HTTPS_PORT (none, or :443,
 # for 443). Otherwise the printed URLs, the saved credential files, and the CORS origins all point
-# at the wrong port.
+# at the wrong port. Call it after kit_compose_model: both values are the model's, as Compose resolves
+# them (quotes, inline comments, defaults and exported values included).
 kit_check_public_origin() {
-    local port origin trimmed explicit effective base expected
-    port=$(kit_env_get HTTPS_PORT "443")
-    origin=$(kit_env_get PUBLIC_ORIGIN "https://localhost")
+    local port="$KIT_MODEL_HTTPS_PORT" origin="$KIT_MODEL_PUBLIC_ORIGIN" trimmed explicit effective
+    local base expected
     trimmed="${origin%/}"
     explicit=""
     base="$trimmed"
@@ -854,26 +898,26 @@ _kit_port_in_use() {
 # compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
 # interface is not detected; Compose then reports it.
 #
-# The database port is the one Compose resolved for db (kit_compose_model), so an exported or
-# interpolated value is the one probed; its variable is POSTGRES_PORT or MSSQL_PORT by engine.
+# Call it after kit_compose_model: the project, the ports and the NGINX address are the ones Compose
+# resolved (exported and interpolated values included), so what is probed is what `up` binds. The
+# database port's variable is POSTGRES_PORT or MSSQL_PORT by engine.
 kit_check_ports() {
-    local project="$1" engine="$2" db_port="$3" bind nginx_host conflicts="" entry var rest port
-    local service host db_var=POSTGRES_PORT
-    [ "$engine" = mssql ] && db_var=MSSQL_PORT
-    bind=$(kit_env_get BIND_ADDRESS "127.0.0.1")
-    nginx_host="$bind"
-    case "$bind" in 0.0.0.0 | "" | "::") nginx_host="127.0.0.1" ;; esac
+    local project="$KIT_MODEL_PROJECT" nginx_host="$KIT_MODEL_NGINX_ADDRESS" conflicts="" entry var
+    local rest port service host db_var=POSTGRES_PORT
+    [ "$KIT_MODEL_ENGINE" = mssql ] && db_var=MSSQL_PORT
+    case "$nginx_host" in 0.0.0.0 | "" | "::") nginx_host="127.0.0.1" ;; esac
     # VAR:port:service:host -- the host last, since an IPv6 BIND_ADDRESS contains colons.
     for entry in \
-        "HTTPS_PORT:$(kit_env_get HTTPS_PORT "443"):nginx:$nginx_host" \
-        "HTTP_PORT:$(kit_env_get HTTP_PORT "80"):nginx:$nginx_host" \
-        "$db_var:$db_port:db:127.0.0.1"; do
+        "HTTPS_PORT:$KIT_MODEL_HTTPS_PORT:nginx:$nginx_host" \
+        "HTTP_PORT:$KIT_MODEL_HTTP_PORT:nginx:$nginx_host" \
+        "$db_var:$KIT_MODEL_DB_PORT:db:127.0.0.1"; do
         var="${entry%%:*}"
         rest="${entry#*:}"
         port="${rest%%:*}"
         rest="${rest#*:}"
         service="${rest%%:*}"
         host="${rest#*:}"
+        [[ "$port" =~ ^[0-9]+$ ]] || kit_die "$var must be a port number; Compose resolved '$port'."
         kit_stack_running "$service" "$project" && continue
         if _kit_port_in_use "$host" "$port"; then
             conflicts="$conflicts $var=$port (on $host)"

@@ -140,10 +140,10 @@ if ($launch.Engine -ceq 'mssql') {
     Assert-KitSqlServerRequired -Model $launch
 }
 else {
-    Assert-KitDatabaseVolume -Project $launch.Project
+    Assert-KitDatabaseVolume -Model $launch
 }
-Assert-KitPublicOrigin
-Assert-KitPortsFree -Project $launch.Project -Engine $launch.Engine -DbPort $launch.DbPort
+Assert-KitPublicOrigin -Model $launch
+Assert-KitPortsFree -Model $launch
 
 # 6. Write the options, then re-read the model with no per-call values and without any
 #    MSSQL_ACCEPT_EULA (even one an earlier start left in this session): what the other wrappers and
