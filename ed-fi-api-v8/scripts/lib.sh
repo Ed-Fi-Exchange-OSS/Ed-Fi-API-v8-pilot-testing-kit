@@ -34,15 +34,16 @@
 #                                     read Compose's resolved model (with the given per-call values)
 #                                     into KIT_MODEL_PROJECT, KIT_MODEL_ENGINE, KIT_MODEL_TEMPLATE,
 #                                     KIT_MODEL_DB_PORT, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
-#                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET and
+#                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_MSSQL_SA_PASSWORD_SET and
 #                                     KIT_MODEL_MSSQL_SA_PASSWORD_OK; kit_die on an invalid field
 #   kit_check_exported_options <engine-option> <template-option>
 #                                     kit_die on an exported empty DATABASE_ENGINE, or an option whose
 #                                     variable is exported with a different value
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
-#   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE or MSSQL_SA_PASSWORD
-#                                     is empty, or MSSQL_SA_PASSWORD can't go into a connection string
+#   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE, SQLCMD_VERSION,
+#                                     SQLCMD_SHA256 or MSSQL_SA_PASSWORD is empty, or
+#                                     MSSQL_SA_PASSWORD can't go into a connection string
 #   kit_accept_sql_server_license <option-given:true|false>
 #                                     show the license link and ask; kit_die unless accepted
 #   kit_remove_engine_volumes <project>
@@ -460,6 +461,9 @@ _kit_mssql_password_usable() {
 #   KIT_MODEL_TEMPLATE               DATABASE_TEMPLATE of the init-template service
 #   KIT_MODEL_DB_PORT                the db service's published host port
 #   KIT_MODEL_MSSQL_BASE_IMAGE_SET   true/false: db's MSSQL_BASE_IMAGE build arg is non-empty
+#   KIT_MODEL_SQLCMD_PINS_SET        true/false: init-identity's SQLCMD_VERSION and SQLCMD_SHA256
+#                                    build args (the go-sqlcmd pins of a SQL Server tools build) are
+#                                    both non-empty
 #   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
 #   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD can go into a SQL Server
 #                                    connection string (_kit_mssql_password_usable); the value itself
@@ -505,6 +509,9 @@ kit_compose_model() {
     KIT_MODEL_DB_PORT=$(_kit_model_field "$model" db 8 published)
     KIT_MODEL_MSSQL_BASE_IMAGE_SET=false
     [ -n "$(_kit_model_field "$model" db 8 MSSQL_BASE_IMAGE)" ] && KIT_MODEL_MSSQL_BASE_IMAGE_SET=true
+    KIT_MODEL_SQLCMD_PINS_SET=false
+    [ -n "$(_kit_model_field "$model" init-identity 8 SQLCMD_VERSION)" ] &&
+        [ -n "$(_kit_model_field "$model" init-identity 8 SQLCMD_SHA256)" ] && KIT_MODEL_SQLCMD_PINS_SET=true
     KIT_MODEL_MSSQL_SA_PASSWORD_SET=false
     [ -n "$(_kit_model_field "$model" db 6 MSSQL_SA_PASSWORD)" ] && KIT_MODEL_MSSQL_SA_PASSWORD_SET=true
     KIT_MODEL_MSSQL_SA_PASSWORD_OK=true
@@ -602,6 +609,10 @@ kit_check_mssql_required() {
     [ "$KIT_MODEL_MSSQL_BASE_IMAGE_SET" = true ] ||
         kit_die "MSSQL_BASE_IMAGE is empty. Copy it from .env.example into .env (it pins the SQL" \
             "Server base image the kit builds its database image from). Nothing was started."
+    [ "$KIT_MODEL_SQLCMD_PINS_SET" = true ] ||
+        kit_die "SQLCMD_VERSION or SQLCMD_SHA256 is empty. Copy both lines from the \"Pinned images" \
+            "and tools\" section of .env.example into .env (they pin the go-sqlcmd release the SQL" \
+            "Server tools image adds). Nothing was started."
     [ "$KIT_MODEL_MSSQL_SA_PASSWORD_SET" = true ] ||
         kit_die "MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from three of" \
             "uppercase, lowercase, digits and symbols). Nothing was started."

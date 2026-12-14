@@ -128,10 +128,11 @@ These apply only with `DATABASE_ENGINE=mssql`; see
   Server license terms`. Pass `--accept-sql-server-eula` (Bash) or `-AcceptSqlServerEula`
   (PowerShell) to accept without the question. `reset` with `--start` takes the same option and
   passes it on; see [Volume reset](#volume-reset).
-- **`start` says `MSSQL_BASE_IMAGE is empty` or `MSSQL_SA_PASSWORD is empty`.** Your `.env` predates
-  the SQL Server option. Copy the SQL Server section from `.env.example` into `.env`, and set your
-  own `MSSQL_SA_PASSWORD`: at least 8 characters, from three of uppercase, lowercase, digits, and
-  symbols, within the limits in the next item.
+- **`start` says `MSSQL_BASE_IMAGE is empty`, `SQLCMD_VERSION or SQLCMD_SHA256 is empty`, or
+  `MSSQL_SA_PASSWORD is empty`.** Your `.env` predates the SQL Server option. Copy into `.env` the
+  SQL Server section of `.env.example` and the `SQLCMD_VERSION` and `SQLCMD_SHA256` lines from its
+  "Pinned images and tools" section. Set your own `MSSQL_SA_PASSWORD`: at least 8 characters, from
+  three of uppercase, lowercase, digits, and symbols, within the limits in the next item.
 - **`start` says `MSSQL_SA_PASSWORD can't be used`.** The kit puts the `sa` password into SQL Server
   connection strings, which can't carry a semicolon, a quote, or a control character, a leading
   `=`, or a leading or trailing space. Choose a value without them in `.env`. If SQL Server has

@@ -28,9 +28,10 @@
     changes nothing and exits non-zero.
 
     With -Start on SQL Server (DATABASE_ENGINE=mssql), it first runs the checks start.ps1 would make
-    on the SQL Server settings (MSSQL_BASE_IMAGE, MSSQL_SA_PASSWORD), and, with input redirected and
-    no -AcceptSqlServerEula, stops: either way, before anything is deleted, so a reset never leaves a
-    start it can already tell would fail. Without -Start, none of that applies.
+    on the SQL Server settings (MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256, MSSQL_SA_PASSWORD),
+    and, with input redirected and no -AcceptSqlServerEula, stops: either way, before anything is
+    deleted, so a reset never leaves a start it can already tell would fail. Without -Start, none of
+    that applies.
 
 .PARAMETER Force
     Skip the interactive confirmation (for scripts and CI).

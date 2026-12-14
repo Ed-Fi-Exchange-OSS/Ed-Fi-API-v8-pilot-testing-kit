@@ -37,7 +37,8 @@ x-tools-build: &tools-build
       BULKLOADCLIENT_VERSION: ${BULKLOADCLIENT_VERSION:?BULKLOADCLIENT_VERSION must be set in .env}
       BULKLOADCLIENT_SHA256: ${BULKLOADCLIENT_SHA256:?BULKLOADCLIENT_SHA256 must be set in .env}
       # The variant: a SQL Server build adds go-sqlcmd. Optional (no :?), so a .env from before the
-      # SQL Server option still parses; tools/Dockerfile fails a SQL Server build without the pins.
+      # SQL Server option still parses. Start checks the pins on SQL Server, and tools/Dockerfile
+      # fails a SQL Server build without them.
       DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
       SQLCMD_VERSION: ${SQLCMD_VERSION:-}
       SQLCMD_SHA256: ${SQLCMD_SHA256:-}

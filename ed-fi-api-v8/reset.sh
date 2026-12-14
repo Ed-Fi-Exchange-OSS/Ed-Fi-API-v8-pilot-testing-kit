@@ -45,9 +45,10 @@ anything other than "yes" -- or running without --force with no terminal attache
 changes nothing and exits non-zero.
 
 With --start on SQL Server (DATABASE_ENGINE=mssql), it first runs the checks ./start.sh would make
-on the SQL Server settings (MSSQL_BASE_IMAGE, MSSQL_SA_PASSWORD), and, with no terminal attached and
-no --accept-sql-server-eula, stops: either way, before anything is deleted, so a reset never leaves
-a start it can already tell would fail. Without --start, none of that applies.
+on the SQL Server settings (MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256, MSSQL_SA_PASSWORD), and,
+with no terminal attached and no --accept-sql-server-eula, stops: either way, before anything is
+deleted, so a reset never leaves a start it can already tell would fail. Without --start, none of
+that applies.
 EOF
 }
 

@@ -38,15 +38,16 @@ Public API (everything else here is a private helper, prefixed with an underscor
     New-KitBase64Key [-Bytes N]          base64 of N (default 32) cryptographically random bytes
     Get-KitComposeModel [-Values H]      read Compose's resolved model (with the per-call values in
                                           hashtable H) into an object with Project, Engine, Template,
-                                          DbPort, MssqlBaseImageSet, MssqlSaPasswordSet and
+                                          DbPort, MssqlBaseImageSet, SqlcmdPinsSet, MssqlSaPasswordSet and
                                           MssqlSaPasswordOk; fatal on an invalid field
     Assert-KitSessionOption -Engine E -Template T
                                           fatal on an exported empty DATABASE_ENGINE, or an option
                                           whose variable is exported with a different value
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
-    Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE or MSSQL_SA_PASSWORD is empty,
-                                          or MSSQL_SA_PASSWORD can't go into a connection string
+    Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256
+                                          or MSSQL_SA_PASSWORD is empty, or MSSQL_SA_PASSWORD can't
+                                          go into a connection string
     Confirm-KitSqlServerLicense [-Accepted]
                                           show the license link and ask; fatal unless accepted
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
@@ -503,6 +504,8 @@ function Get-KitMapValue {
 #   Template             DATABASE_TEMPLATE of the init-template service
 #   DbPort               the db service's published host port
 #   MssqlBaseImageSet    db's MSSQL_BASE_IMAGE build arg is non-empty
+#   SqlcmdPinsSet        init-identity's SQLCMD_VERSION and SQLCMD_SHA256 build args (the go-sqlcmd
+#                        pins of a SQL Server tools build) are both non-empty
 #   MssqlSaPasswordSet   db's MSSQL_SA_PASSWORD is non-empty
 #   MssqlSaPasswordOk    db's MSSQL_SA_PASSWORD can go into a SQL Server connection string
 #                        (Test-KitMssqlPasswordUsable); the value itself is never kept
@@ -545,12 +548,16 @@ function Get-KitComposeModel {
     }
 
     $saPassword = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD')
+    $identityBuildArgs = @('services', 'init-identity', 'build', 'args')
+    $sqlcmdPinsSet = [bool](Get-KitMapValue $model ($identityBuildArgs + 'SQLCMD_VERSION')) -and
+        [bool](Get-KitMapValue $model ($identityBuildArgs + 'SQLCMD_SHA256'))
     $result = [pscustomobject]@{
         Project            = Get-KitMapValue $model @('name')
         Engine             = Get-KitMapValue $model @('services', 'config', 'environment', 'AppSettings__Datastore')
         Template           = Get-KitMapValue $model @('services', 'init-template', 'environment', 'DATABASE_TEMPLATE')
         DbPort             = Get-KitMapValue $model @('services', 'db', 'ports', '0', 'published')
         MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
+        SqlcmdPinsSet      = $sqlcmdPinsSet
         MssqlSaPasswordSet = [bool]$saPassword
         MssqlSaPasswordOk  = Test-KitMssqlPasswordUsable -Value $saPassword
     }
@@ -648,6 +655,11 @@ function Assert-KitSqlServerRequired {
     if (-not $Model.MssqlBaseImageSet) {
         Stop-KitWithError ('MSSQL_BASE_IMAGE is empty. Copy it from .env.example into .env (it pins the ' +
             'SQL Server base image the kit builds its database image from). Nothing was started.')
+    }
+    if (-not $Model.SqlcmdPinsSet) {
+        Stop-KitWithError ('SQLCMD_VERSION or SQLCMD_SHA256 is empty. Copy both lines from the "Pinned ' +
+            'images and tools" section of .env.example into .env (they pin the go-sqlcmd release the ' +
+            'SQL Server tools image adds). Nothing was started.')
     }
     if (-not $Model.MssqlSaPasswordSet) {
         Stop-KitWithError ('MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from ' +
