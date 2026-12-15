@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Licensed to the Ed-Fi Alliance under one or more agreements.
+# The Ed-Fi Alliance licenses this file to you under the Apache License, Version 2.0.
+# See the LICENSE and NOTICES files in the project root for more information.
+
+# CI check (kit-smoke.yml) that the kit's Bash library works on the oldest Docker Compose the kit accepts.
+# The Compose on a runner is always recent, and the library reads the text of `docker compose config`,
+# whose layout has changed between versions.
+#
+# For each engine, it runs the library's own kit_require_compose and kit_compose_model with the minimum
+# Compose and with the runner's, and fails unless both read the same values. It also fails if the library
+# accepts an older Compose than the one tested here, so the two can't drift apart. Starts no stack.
+#
+# Usage: assert-minimum-compose.sh <kit-dir>    in a checkout without a .env, so .env.example is read.
+
+set -euo pipefail
+
+# The minimum in kit_require_compose (scripts/lib.sh) and Assert-KitComposeAvailable (scripts/lib.ps1).
+minimum=2.22.0
+image="docker/compose-bin:v$minimum@sha256:c7f140df9d9a066ecf91f671aa1ec7be59e55f06cf096d4bb7e0d7d4045e6516"
+
+kit_dir=${1:?usage: assert-minimum-compose.sh <kit-dir>}
+lib="$kit_dir/scripts/lib.sh"
+[ -f "$lib" ] || {
+    echo "ERROR: $lib not found." >&2
+    exit 1
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+# A Docker config folder of its own, with the minimum Compose as its plugin. Docker looks there before the
+# system-wide plugin folders.
+mkdir -p "$scratch/config/cli-plugins"
+container=$(docker create "$image" /docker-compose)
+docker cp "$container:/docker-compose" "$scratch/config/cli-plugins/docker-compose"
+docker rm "$container" >/dev/null
+
+actual=$(DOCKER_CONFIG="$scratch/config" docker compose version --short)
+[ "${actual#v}" = "$minimum" ] || {
+    echo "ERROR: expected to run Compose $minimum, but Docker ran $actual." >&2
+    exit 1
+}
+
+# read_model <engine> -- every KIT_MODEL_* value the library reads (it keeps no secret in them).
+read_model() (
+    # shellcheck source=/dev/null
+    . "$lib"
+    kit_require_compose
+    kit_compose_model "DATABASE_ENGINE=$1"
+    set | grep '^KIT_MODEL_'
+)
+
+failed=0
+for engine in postgresql mssql; do
+    echo "$engine: Compose $minimum and $(docker compose version --short)"
+    if ! DOCKER_CONFIG="$scratch/config" read_model "$engine" >"$scratch/minimum" ||
+        ! read_model "$engine" >"$scratch/current"; then
+        echo "FAIL: the library could not read the $engine configuration."
+        failed=1
+    elif ! diff -u --label "Compose $minimum" --label "this runner's Compose" \
+        "$scratch/minimum" "$scratch/current"; then
+        echo "FAIL: the library reads different $engine values with Compose $minimum."
+        failed=1
+    fi
+done
+
+# accepts <version> -- succeeds if the library accepts <version>, which a stub reports. The stub's variable
+# needs a name that kit_require_compose doesn't declare, or it would read that function's local instead.
+accepts() (
+    # shellcheck source=/dev/null
+    . "$lib"
+    stub_version=$1
+    # shellcheck disable=SC2317,SC2329  # called by kit_require_compose
+    docker() { echo "$stub_version"; }
+    kit_require_compose
+) 2>/dev/null
+
+minor=${minimum#*.}
+older="${minimum%%.*}.$((${minor%%.*} - 1)).0"
+if ! accepts "$minimum"; then
+    echo "FAIL: the library refuses Compose $minimum."
+    failed=1
+elif accepts "$older"; then
+    echo "FAIL: the library accepts Compose $older, which is older than the $minimum tested here."
+    failed=1
+fi
+
+[ "$failed" -eq 0 ] || exit 1
+echo "OK: the library works on Compose $minimum and refuses $older."

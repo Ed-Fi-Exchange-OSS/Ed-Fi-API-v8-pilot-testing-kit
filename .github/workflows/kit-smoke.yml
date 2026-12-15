@@ -12,7 +12,7 @@ on:
     paths:
       - 'ed-fi-api-v8/**'
       - '.github/workflows/kit-smoke.yml'
-      - '.github/scripts/assert-image-pins.sh'
+      - '.github/scripts/**'
   schedule:
     # 06:17 UTC daily
     - cron: '17 6 * * *'
@@ -44,7 +44,26 @@ jobs:
         run: shellcheck tools/bulkloadclient.sh nginx/entrypoint.d/40-kit-features.sh
 
       - name: shellcheck - CI scripts
-        run: shellcheck .github/scripts/assert-image-pins.sh
+        run: shellcheck .github/scripts/*.sh
+
+      # macOS ships Bash 3.2 (FR-LIFE-2, NFR-PORT-1), which rejects some syntax that this runner's Bash
+      # and shellcheck accept. This only parses the scripts; nothing runs.
+      - name: Parse the host scripts with Bash 3.2
+        working-directory: ed-fi-api-v8
+        run: |
+          docker run --rm -v "$PWD:/kit:ro" -w /kit \
+            bash:3.2@sha256:c96e207d53f6a1cd1758e53319fb534940b0715547f0db50b498e36db743015a \
+            bash -c '
+              rc=0
+              for script in *.sh scripts/*.sh ssl/*.sh; do
+                echo "$script"
+                bash -n "$script" || rc=1
+              done
+              exit "$rc"
+            '
+
+      - name: Read the configuration with the minimum Docker Compose
+        run: bash .github/scripts/assert-minimum-compose.sh ed-fi-api-v8
 
   psscriptanalyzer:
     name: PSScriptAnalyzer
@@ -101,6 +120,30 @@ jobs:
       - name: Check the running images against the .env.example pins
         shell: bash
         run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
+
+      # FR-LIFE-4: rerunning start, then bootstrap, against the running stack must succeed and replace no
+      # container. start runs without its options this time, as a participant reruns it: the engine and
+      # template come from .env.
+      - name: Record the running containers
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh save ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Start again
+        run: ./ed-fi-api-v8/start.sh ${{ matrix.accept_eula }}
+
+      - name: Check that starting again replaced no container
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Run bootstrap again
+        run: ./ed-fi-api-v8/bootstrap.sh
+
+      - name: Check that bootstrap replaced no container
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
 
       # From here on, run regardless of whether the steps above succeeded, so a failure is
       # debuggable from the Actions UI without re-running anything.
@@ -176,6 +219,34 @@ jobs:
       - name: Check the running images against the .env.example pins
         shell: bash
         run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
+
+      # FR-LIFE-4: rerunning start, then bootstrap, against the running stack must succeed and replace no
+      # container. start runs without its options this time, as a participant reruns it: the engine and
+      # template come from .env. Each step is a new PowerShell process, so bootstrap runs without the license
+      # acceptance that start.ps1 leaves in its session.
+      - name: Record the running containers
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh save ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Start again
+        run: ./ed-fi-api-v8/start.ps1 ${{ matrix.accept_eula }}
+
+      - name: Check that starting again replaced no container
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Run bootstrap again
+        run: ./ed-fi-api-v8/bootstrap.ps1
+
+      - name: Check that bootstrap replaced no container
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
 
       # From here on, run regardless of whether the steps above succeeded.
       - name: Collect docker compose logs
