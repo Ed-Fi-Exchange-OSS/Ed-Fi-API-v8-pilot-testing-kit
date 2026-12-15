@@ -12,7 +12,7 @@
 # Runs after Ed-Fi API v8 is healthy (it POSTs baseline records through the Ed-Fi API v8 REST API) and after
 # init-template (the education organization category, grade level, and school category descriptors
 # it needs must already exist). Also runnable standalone with `docker compose run --rm
-# init-bootstrap` (FR-BOOT-10, the `bootstrap` script), against either template (FR-EDORG-8:
+# --no-deps init-bootstrap` (FR-BOOT-10, the `bootstrap` script), against either template (FR-EDORG-8:
 # the baseline IDs don't collide with the populated template's sample organizations).
 #
 # Credential handling (FR-BOOT-4/5/6/7):

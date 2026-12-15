@@ -51,6 +51,9 @@ services:
     # Healthy only once sqlserver/entrypoint.sh has finished: the database is ONLINE with
     # READ_COMMITTED_SNAPSHOT and ALLOW_SNAPSHOT_ISOLATION on. The password goes through
     # SQLCMDPASSWORD, never sqlcmd's arguments.
+    # start_period + retries x interval (360s) must stay longer than the entrypoint's INIT_WAIT_SECONDS
+    # (300s) plus its last attempt and one more probe, or Compose gives up while it is still retrying.
+    # A long start_period doesn't slow a normal start: the first successful probe makes db healthy.
     healthcheck:
       test:
         - CMD-SHELL
@@ -62,7 +65,7 @@ services:
       interval: 10s
       timeout: 10s
       retries: 12
-      start_period: 60s
+      start_period: 240s
     restart: unless-stopped
     logging: *logging
 

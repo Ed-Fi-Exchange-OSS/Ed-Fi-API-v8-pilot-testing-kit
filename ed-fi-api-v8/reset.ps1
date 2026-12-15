@@ -35,8 +35,8 @@
       - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
         MSSQL_SA_PASSWORD must be set, the password usable (plain ASCII) and within SQL Server's
         rules, and MSSQL_DB_NAME 1-123 letters, digits or underscores and not a name SQL Server
-        reserves; and with input redirected (no one to ask about the SQL Server license),
-        -AcceptSqlServerEula is needed.
+        reserves; no .env value may have a '$' that should be written '$$'; and with input
+        redirected (no one to ask about the SQL Server license), -AcceptSqlServerEula is needed.
     Without -Start, none of that applies.
 
 .PARAMETER Force

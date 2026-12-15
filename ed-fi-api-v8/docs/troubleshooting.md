@@ -135,6 +135,10 @@ These apply only with `DATABASE_ENGINE=mssql`; see
   SQL Server section of `.env.example` and the `SQLCMD_VERSION` and `SQLCMD_SHA256` lines from its
   "Pinned images and tools" section. Set your own `MSSQL_SA_PASSWORD`: 8 to 128 characters, from
   three of uppercase, lowercase, digits, and symbols, within the limits in the next item.
+- **`start` says a value in `.env` `has a '$' followed by a name that isn't set`.** Compose reads
+  `$NAME` in `.env` as a variable, so a password such as `abc$Def1` would silently become `abc`. Write
+  each literal `$` as `$$`. Look first at `MSSQL_SA_PASSWORD`; any other value in `.env` can cause it
+  too. The message leaves the name out because it can be part of a password.
 - **`start` says `MSSQL_SA_PASSWORD can't be used`.** The kit accepts only plain ASCII characters in
   the `sa` password: no accented letters or emoji. This is the kit's own restriction. SQL Server
   accepts some of those passwords, but the kit's scripts can't check them reliably before a reset
@@ -164,7 +168,8 @@ These apply only with `DATABASE_ENGINE=mssql`; see
   amd64 only. To retry the build alone, run `docker compose build db` (with `DATABASE_ENGINE=mssql`
   in `.env`).
 - **The `db` service never becomes healthy.** `db` is healthy only once SQL Server is running and the
-  database `MSSQL_DB_NAME` is online with snapshot isolation on. Read its log:
+  database `MSSQL_DB_NAME` is online with snapshot isolation on. `start` waits about 6 minutes for that
+  before it fails. Read its log:
 
   ```shell
   docker compose logs db
@@ -272,8 +277,8 @@ fixed:
 ```
 
 This requires the stack to already be running (`./start.sh` first) -- otherwise it fails fast with
-a message telling you to start the stack first, rather than letting `docker compose run` silently
-bring up every dependency on its own.
+a message telling you to start the stack first. It runs only the bootstrap step and leaves every other
+container as it is; to rerun the other initialization steps too, run `start` again.
 
 ## Updating an existing kit
 

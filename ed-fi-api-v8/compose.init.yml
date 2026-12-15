@@ -244,8 +244,8 @@ services:
     logging: *logging
 
   # Creates the bootstrap credential (written to .runtime/bootstrap-credentials.json) and any missing
-  # baseline education organizations. Rerun with `docker compose run --rm init-bootstrap`. Runs as
-  # root to write the bind mount, then gives the file to the owner of .runtime/ (tracked in git, so
+  # baseline education organizations. Rerun with `docker compose run --rm --no-deps init-bootstrap`.
+  # Runs as root to write the bind mount, then gives the file to the owner of .runtime/ (tracked in git, so
   # it's the host user). See init/bootstrap.sh.
   init-bootstrap:
     <<: *tools-image

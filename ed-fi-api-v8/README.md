@@ -720,8 +720,9 @@ delete those directories yourself if you want logs and saved credentials gone to
   `.\start.ps1 -DatabaseEngine mssql`).
 - **Repair bootstrapping without a full reset:** `./bootstrap.sh` / `.ps1` reruns the bootstrap
   credential and baseline hierarchy creation against an already-running stack (`docker compose run
-  --rm init-bootstrap`); useful if `bootstrap-credentials.json` was lost or a baseline record was
-  deleted by hand. Requires the stack to already be running.
+  --rm --no-deps init-bootstrap`); useful if `bootstrap-credentials.json` was lost or a baseline
+  record was deleted by hand. Requires the stack to already be running, and leaves its containers as
+  they are.
 
 ## Troubleshooting
 

@@ -22,8 +22,9 @@
        changing nothing, if the selected database engine doesn't match an existing database:
        switching between PostgreSQL and SQL Server needs reset.ps1 first.
     4. On SQL Server: checks MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256, MSSQL_SA_PASSWORD and
-       MSSQL_DB_NAME, and asks you to accept the SQL Server license terms. It asks on every SQL Server
-       start; the answer is never saved to a file.
+       MSSQL_DB_NAME, and that no .env value has a '$' that should be written '$$'. Then asks you to
+       accept the SQL Server license terms. It asks on every SQL Server start; the answer is never saved
+       to a file.
     5. Stops, naming the .env variables to change, if HTTPS_PORT, HTTP_PORT, or the database port
        (POSTGRES_PORT or MSSQL_PORT) is already in use on this host (PUBLIC_ORIGIN must carry the
        same port as HTTPS_PORT).

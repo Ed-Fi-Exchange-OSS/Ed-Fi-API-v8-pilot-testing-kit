@@ -40,6 +40,7 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           hashtable H) into an object with Project, Engine, Template,
                                           DbPort, DbImage, HttpsPort, HttpPort, NginxAddress,
                                           PublicOrigin, MssqlBaseImageSet, SqlcmdPinsSet,
+                                          UnsetReference,
                                           MssqlDbName, MssqlSaPasswordSet, MssqlSaPasswordOk and
                                           MssqlSaPasswordStrong; fatal on an invalid field, or if
                                           Compose can't read the configuration (without Compose's own
@@ -52,7 +53,8 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
     Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256
-                                          or MSSQL_SA_PASSWORD is empty, MSSQL_SA_PASSWORD has a
+                                          or MSSQL_SA_PASSWORD is empty, a .env value has an
+                                          unescaped '$' before an unset name, MSSQL_SA_PASSWORD has a
                                           character the kit doesn't accept or doesn't meet SQL
                                           Server's rules, or MSSQL_DB_NAME isn't 1-123 letters,
                                           digits or underscores or is a name SQL Server reserves
@@ -575,6 +577,8 @@ function Stop-KitComposeConfigError {
 #   MssqlBaseImageSet    db's MSSQL_BASE_IMAGE build arg is non-empty
 #   SqlcmdPinsSet        init-identity's SQLCMD_VERSION and SQLCMD_SHA256 build args (the go-sqlcmd
 #                        pins of a SQL Server tools build) are both non-empty
+#   UnsetReference       Compose warned that a '$NAME' it read isn't set, so it dropped that part of a
+#                        value. The warning's text is never kept: the name can be part of a password
 #   MssqlDbName          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   MssqlSaPasswordSet   db's MSSQL_SA_PASSWORD is non-empty
 #   MssqlSaPasswordOk    db's MSSQL_SA_PASSWORD has only characters the kit accepts
@@ -614,6 +618,10 @@ function Get-KitComposeModel {
     if ($null -eq $model) {
         Stop-KitComposeConfigError -Lines $errors
     }
+    $unsetReference = @($errors | Where-Object {
+            $_ -cmatch 'variable is not set\. Defaulting to a blank string'
+        }).Count -gt 0
+    $errors = $null
 
     $saPassword = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD')
     $identityBuildArgs = @('services', 'init-identity', 'build', 'args')
@@ -635,6 +643,7 @@ function Get-KitComposeModel {
         CsPathBase         = Get-KitMapValue $model ($nginxEnvironment + 'CONFIGURATION_SERVICE_PATH_BASE')
         MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
         SqlcmdPinsSet      = $sqlcmdPinsSet
+        UnsetReference     = $unsetReference
         MssqlDbName        = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_DB_NAME')
         MssqlSaPasswordSet = [bool]$saPassword
         MssqlSaPasswordOk  = Test-KitMssqlPasswordUsable -Value $saPassword
@@ -728,7 +737,10 @@ function Assert-KitEngineVolume {
 }
 
 # Assert-KitSqlServerRequired -Model M -- on a SQL Server model: Compose no longer requires these (so
-# stop and reset still parse an older .env), so start does.
+# stop and reset still parse an older .env), so start does. UnsetReference is refused here, on SQL Server
+# only: a PostgreSQL .env with an unescaped '$' has always started (with the shortened value), and must
+# keep working. It comes before the password checks, which would otherwise report a password such as
+# '$Name1' as empty.
 function Assert-KitSqlServerRequired {
     param([Parameter(Mandatory)] $Model)
     if (-not $Model.MssqlBaseImageSet) {
@@ -739,6 +751,11 @@ function Assert-KitSqlServerRequired {
         Stop-KitWithError ('SQLCMD_VERSION or SQLCMD_SHA256 is empty. Copy both lines from the "Pinned ' +
             'images and tools" section of .env.example into .env (they pin the go-sqlcmd release the ' +
             'SQL Server tools image adds). Nothing was started.')
+    }
+    if ($Model.UnsetReference) {
+        Stop-KitWithError ("A value in .env has a '`$' followed by a name that isn't set, so Compose " +
+            "dropped that part of it. Write a literal '`$' as '`$`$'; check MSSQL_SA_PASSWORD first. The " +
+            "name isn't shown here because it can be part of a password. Nothing was started.")
     }
     if (-not $Model.MssqlSaPasswordSet) {
         Stop-KitWithError ('MSSQL_SA_PASSWORD is empty. Set it in .env (8 to 128 characters, from ' +
@@ -1409,8 +1426,8 @@ function Get-KitActiveTemplate {
 }
 
 # Test-KitStackRunning [-Service X] -- true if X (default "dms") is currently running. Used to fail
-# fast with "run start first" instead of letting `docker compose run` bring up dependencies on its
-# own (bootstrap.ps1, and later new-credential.ps1 / smoke-test.ps1).
+# fast with "run start first" (bootstrap.ps1), because `docker compose run --no-deps` starts nothing
+# else.
 # An optional -Project pins the Compose project (start.ps1 passes the one it checked).
 function Test-KitStackRunning {
     param([string] $Service = 'dms', [string] $Project = '')

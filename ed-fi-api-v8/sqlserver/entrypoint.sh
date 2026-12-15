@@ -21,7 +21,8 @@ set -euo pipefail
 
 readonly SQLCMD=/opt/mssql-tools18/bin/sqlcmd
 readonly SQLSERVR=/opt/mssql/bin/sqlservr
-# How long the background job keeps trying, from the start of the container.
+# How long the background job keeps trying, from the start of the container. The healthcheck in
+# compose.db-mssql.yml must allow longer than this; change the two together.
 readonly INIT_WAIT_SECONDS=300
 
 log() {

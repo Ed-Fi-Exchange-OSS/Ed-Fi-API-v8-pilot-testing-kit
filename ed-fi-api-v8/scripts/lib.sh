@@ -36,7 +36,8 @@
 #                                     KIT_MODEL_DB_PORT, KIT_MODEL_DB_IMAGE, KIT_MODEL_HTTPS_PORT,
 #                                     KIT_MODEL_HTTP_PORT, KIT_MODEL_NGINX_ADDRESS,
 #                                     KIT_MODEL_PUBLIC_ORIGIN, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
-#                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_MSSQL_DB_NAME,
+#                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_UNSET_REFERENCE,
+#                                     KIT_MODEL_MSSQL_DB_NAME,
 #                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET, KIT_MODEL_MSSQL_SA_PASSWORD_OK
 #                                     and KIT_MODEL_MSSQL_SA_PASSWORD_STRONG; kit_die on an invalid
 #                                     field, or if Compose can't read the configuration (without
@@ -49,7 +50,8 @@
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
 #   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE, SQLCMD_VERSION,
-#                                     SQLCMD_SHA256 or MSSQL_SA_PASSWORD is empty, MSSQL_SA_PASSWORD
+#                                     SQLCMD_SHA256 or MSSQL_SA_PASSWORD is empty, a .env value has an
+#                                     unescaped '$' before an unset name, MSSQL_SA_PASSWORD
 #                                     has a character the kit doesn't accept or doesn't meet SQL
 #                                     Server's rules, or MSSQL_DB_NAME isn't 1-123 letters, digits or
 #                                     underscores or is a name SQL Server reserves
@@ -583,6 +585,9 @@ _kit_compose_config_failed() {
 #   KIT_MODEL_SQLCMD_PINS_SET        true/false: init-identity's SQLCMD_VERSION and SQLCMD_SHA256
 #                                    build args (the go-sqlcmd pins of a SQL Server tools build) are
 #                                    both non-empty
+#   KIT_MODEL_UNSET_REFERENCE        true/false: Compose warned that a '$NAME' it read isn't set, so it
+#                                    dropped that part of a value. The warning's text is never kept: the
+#                                    name can be part of a password
 #   KIT_MODEL_MSSQL_DB_NAME          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
 #   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD has only characters the kit
@@ -620,6 +625,11 @@ kit_compose_model() {
     if [ "$rc" -ne 0 ] || [ -z "$model" ]; then
         _kit_compose_config_failed "$err"
     fi
+    KIT_MODEL_UNSET_REFERENCE=false
+    case "$err" in
+        *'variable is not set. Defaulting to a blank string'*) KIT_MODEL_UNSET_REFERENCE=true ;;
+    esac
+    err=""
 
     KIT_MODEL_PROJECT=$(_kit_model_field "$model" - 0 name)
     KIT_MODEL_ENGINE=$(_kit_model_field "$model" config 6 AppSettings__Datastore)
@@ -735,7 +745,10 @@ kit_check_engine_volumes() {
 }
 
 # kit_check_mssql_required -- after kit_compose_model on a SQL Server model: Compose no longer
-# requires these (so stop and reset still parse an older .env), so start does.
+# requires these (so stop and reset still parse an older .env), so start does. KIT_MODEL_UNSET_REFERENCE
+# is refused here, on SQL Server only: a PostgreSQL .env with an unescaped '$' has always started (with
+# the shortened value), and must keep working. It comes before the password checks, which would
+# otherwise report a password such as '$Name1' as empty.
 kit_check_mssql_required() {
     [ "$KIT_MODEL_MSSQL_BASE_IMAGE_SET" = true ] ||
         kit_die "MSSQL_BASE_IMAGE is empty. Copy it from .env.example into .env (it pins the SQL" \
@@ -744,6 +757,10 @@ kit_check_mssql_required() {
         kit_die "SQLCMD_VERSION or SQLCMD_SHA256 is empty. Copy both lines from the \"Pinned images" \
             "and tools\" section of .env.example into .env (they pin the go-sqlcmd release the SQL" \
             "Server tools image adds). Nothing was started."
+    [ "$KIT_MODEL_UNSET_REFERENCE" = false ] ||
+        kit_die "A value in .env has a '\$' followed by a name that isn't set, so Compose dropped that" \
+            "part of it. Write a literal '\$' as '\$\$'; check MSSQL_SA_PASSWORD first. The name isn't" \
+            "shown here because it can be part of a password. Nothing was started."
     [ "$KIT_MODEL_MSSQL_SA_PASSWORD_SET" = true ] ||
         kit_die "MSSQL_SA_PASSWORD is empty. Set it in .env (8 to 128 characters, from three of" \
             "uppercase, lowercase, digits and symbols). Nothing was started."
@@ -1349,8 +1366,8 @@ kit_current_template() {
 }
 
 # kit_stack_running [service] -- true (exit 0) if <service> (default "dms") is currently running.
-# Used to fail fast with "run start first" instead of letting `docker compose run` bring up
-# dependencies on its own (bootstrap.sh, and later new-credential.sh / smoke-test.sh).
+# Used to fail fast with "run start first" (bootstrap.sh), because `docker compose run --no-deps` starts
+# nothing else.
 # An optional <project> pins the Compose project (start.sh passes the one it checked).
 kit_stack_running() {
     local service="${1:-dms}"
