@@ -50,8 +50,9 @@
 #                                     kit_die if <project> holds the other engine's database volume
 #   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE, SQLCMD_VERSION,
 #                                     SQLCMD_SHA256 or MSSQL_SA_PASSWORD is empty, MSSQL_SA_PASSWORD
-#                                     can't go into a connection string or is too weak for SQL Server,
-#                                     or MSSQL_DB_NAME isn't 1-128 letters, digits or underscores
+#                                     has a character the kit doesn't accept or doesn't meet SQL
+#                                     Server's rules, or MSSQL_DB_NAME isn't 1-123 letters, digits or
+#                                     underscores or is a name SQL Server reserves
 #   kit_accept_sql_server_license <option-given:true|false>
 #                                     show the license link and ask; kit_die unless accepted
 #   kit_remove_engine_volumes <project>
@@ -457,50 +458,49 @@ _kit_model_port() {
 }
 
 # _kit_mssql_password_usable <yaml-scalar> -- succeeds if the value, given as `docker compose config`
-# wrote it (_kit_model_field ... raw), can go unquoted into the kit's SQL Server connection strings
-# (compose.db-mssql.env, init/db-mssql.sh). Microsoft.Data.SqlClient can't parse a value with ';' in
-# it, a leading or trailing quote, a leading '=' (read as an escaped '=' in the key), or some control
-# characters, and it trims leading and trailing spaces. So, identically in lib.ps1's
-# Test-KitMssqlPasswordUsable: no semicolon, single or double quote, or ASCII control character
-# (0x00-0x1F, 0x7F) anywhere, no leading '=', and no leading or trailing space.
-# The rule is all ASCII, so neither YAML's quoting here nor PowerShell's decoding of Compose's output
-# (which follows the console code page) can change the answer:
+# wrote it (_kit_model_field ... raw), has only characters the kit accepts. It goes unquoted into the
+# kit's SQL Server connection strings (compose.db-mssql.env, init/db-mssql.sh), and
+# Microsoft.Data.SqlClient can't parse a value with ';' in it, a leading or trailing quote, a leading
+# '=' (read as an escaped '=' in the key), or some control characters, and it trims leading and
+# trailing spaces. So, identically in lib.ps1's Test-KitMssqlPasswordUsable: only printable ASCII
+# (0x20-0x7E), no semicolon, single or double quote anywhere, no leading '=', and no leading or trailing
+# space.
+# ASCII only is the kit's own restriction: SQL Server accepts other characters, but the two shells
+# can't count or classify them alike, so _kit_mssql_password_strong couldn't tell whether SQL Server
+# would take the value, and reset --start would delete the data first.
+# Neither YAML's quoting here nor PowerShell's decoding of Compose's output (which follows the console
+# code page) can change the answer:
 #   - a quote is refused anywhere, and YAML's escaped forms ('' and \") hold one only when the value
 #     does;
-#   - Compose writes an ASCII control character only as an escape in a double-quoted scalar (\t, \r,
-#     \e, \x7f, ...), or a line feed as a block scalar (| or >). In a double-quoted scalar, escaped
-#     backslashes (\\) and the escapes of non-ASCII characters (\x80-\xff, \uXXXX, \UXXXXXXXX, \N,
-#     \_, \L, \P) are removed, and any escape left is refused; every block scalar is refused.
-#     Compose also double-quotes values that would read as another YAML type, such as "12345678";
-#     those carry no escape and are checked as they are.
+#   - Compose writes a control character only as an escape in a double-quoted scalar (\t, \r, \e,
+#     \x7f, ...), or a line feed as a block scalar (| or >), and a non-ASCII character as it is or as
+#     an escape (\xXX, \uXXXX, \_, ...). In a double-quoted scalar, escaped backslashes (\\) are
+#     removed, and any escape left is refused; every block scalar is refused. Compose also
+#     double-quotes values that would read as another YAML type, such as "12345678"; those carry no
+#     escape and are checked as they are.
 _kit_mssql_password_usable() {
-    local v="$1" h='[0123456789abcdefABCDEF]'
+    local LC_ALL=C # makes the range below exact, byte by byte
+    local v="$1"
     case "$v" in
         '|'* | '>'*) return 1 ;;
         \"*\")
             v="${v:1:${#v}-2}"
             v="${v//\\\\/}"
-            v="${v//\\x[89abcdefABCDEF]$h/}"
-            v="${v//\\u$h$h$h$h/}"
-            v="${v//\\U$h$h$h$h$h$h$h$h/}"
-            v="${v//\\[N_LP]/}"
             case "$v" in *\\*) return 1 ;; esac
             ;;
         \'*\') v="${v:1:${#v}-2}" ;;
     esac
     case "$v" in
-        *\;* | *\'* | *\"* | =* | ' '* | *' ') return 1 ;;
+        *[!\ -~]* | *\;* | *\'* | *\"* | =* | ' '* | *' ') return 1 ;;
     esac
     return 0
 }
 
-# _kit_mssql_password_strong <yaml-scalar> -- succeeds unless the value, given as for
-# _kit_mssql_password_usable, is sure to fail SQL Server's sa password rule: at least 8 characters,
-# from three of uppercase, lowercase, digits and symbols. A value with a non-ASCII character passes
-# unchecked: PowerShell's decoding of Compose's output can change how many characters it seems to have
-# (see Test-KitMssqlPasswordStrong in lib.ps1, which follows the same rule), and SQL Server itself
-# still checks it. Compose writes each '$' of a value as '$$', which counts as one character here.
-# LC_ALL=C, for this function only, makes ranges such as A-Z exact.
+# _kit_mssql_password_strong <yaml-scalar> -- succeeds if the value, given as for
+# _kit_mssql_password_usable and accepted by it, meets SQL Server's sa password rule: 8 to 128
+# characters, from three of uppercase, lowercase, digits and symbols. Test-KitMssqlPasswordStrong in
+# lib.ps1 follows the same rule. Compose writes each '$' of a value as '$$', which counts as one
+# character here. LC_ALL=C, for this function only, makes ranges such as A-Z exact.
 _kit_mssql_password_strong() {
     local LC_ALL=C
     local v="$1" classes=0
@@ -508,25 +508,31 @@ _kit_mssql_password_strong() {
         \"*\")
             v="${v:1:${#v}-2}"
             v="${v//\\\\/!}"
-            case "$v" in *\\*) return 0 ;; esac # an escaped non-ASCII character
             ;;
         \'*\') v="${v:1:${#v}-2}" ;;
     esac
-    case "$v" in *[!\ -~]*) return 0 ;; esac
     v="${v//\$\$/!}"
     case "$v" in *[A-Z]*) classes=$((classes + 1)) ;; esac
     case "$v" in *[a-z]*) classes=$((classes + 1)) ;; esac
     case "$v" in *[0-9]*) classes=$((classes + 1)) ;; esac
     case "$v" in *[!A-Za-z0-9]*) classes=$((classes + 1)) ;; esac
-    [ "${#v}" -ge 8 ] && [ "$classes" -ge 3 ]
+    [ "${#v}" -ge 8 ] && [ "${#v}" -le 128 ] && [ "$classes" -ge 3 ]
 }
 
-# _kit_mssql_db_name_valid <name> -- succeeds if <name> is 1-128 ASCII letters, digits or underscores,
-# the rule sqlserver/entrypoint.sh enforces in the container. LC_ALL=C because in a locale such as
+# _kit_mssql_db_name_valid <name> -- succeeds if <name> is 1-123 ASCII letters, digits or underscores
+# and not, in any letter case, a SQL Server system database or a Windows device name (SQL Server can't
+# create files with those). 123 is SQL Server's limit when, as here, CREATE DATABASE names no log file:
+# it adds _log to the name. The same rule as lib.ps1's Assert-KitSqlServerRequired, and as
+# sqlserver/entrypoint.sh enforces in the container. LC_ALL=C because in a locale such as
 # en_US.UTF-8 bash's [A-Z] also matches accented letters, which the container refuses.
 _kit_mssql_db_name_valid() {
     local LC_ALL=C
-    [[ "$1" =~ ^[A-Za-z0-9_]{1,128}$ ]]
+    [[ "$1" =~ ^[A-Za-z0-9_]{1,123}$ ]] || return 1
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        master | model | msdb | tempdb | mssqlsystemresource) return 1 ;;
+        con | prn | aux | nul | com[1-9] | lpt[1-9]) return 1 ;;
+    esac
+    return 0
 }
 
 # _kit_compose_config_failed <stderr> -- kit_die: `docker compose config` failed. Compose's errors about
@@ -579,8 +585,8 @@ _kit_compose_config_failed() {
 #                                    both non-empty
 #   KIT_MODEL_MSSQL_DB_NAME          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
-#   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD can go into a SQL Server
-#                                    connection string (_kit_mssql_password_usable)
+#   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD has only characters the kit
+#                                    accepts (_kit_mssql_password_usable)
 #   KIT_MODEL_MSSQL_SA_PASSWORD_STRONG
 #                                    true/false: it meets SQL Server's sa password rule
 #                                    (_kit_mssql_password_strong); the value itself is never kept
@@ -739,21 +745,23 @@ kit_check_mssql_required() {
             "and tools\" section of .env.example into .env (they pin the go-sqlcmd release the SQL" \
             "Server tools image adds). Nothing was started."
     [ "$KIT_MODEL_MSSQL_SA_PASSWORD_SET" = true ] ||
-        kit_die "MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from three of" \
+        kit_die "MSSQL_SA_PASSWORD is empty. Set it in .env (8 to 128 characters, from three of" \
             "uppercase, lowercase, digits and symbols). Nothing was started."
     [ "$KIT_MODEL_MSSQL_SA_PASSWORD_OK" = true ] ||
-        kit_die "MSSQL_SA_PASSWORD can't be used: the kit puts it into SQL Server connection strings," \
-            "so it must not contain a semicolon, a quote or a control character, start with '=', or" \
-            "start or end with a space. Choose another value in .env. If SQL Server has already" \
-            "initialized its database with the old value, also run ./reset.sh, which deletes the" \
-            "kit's data. Nothing was started."
+        kit_die "MSSQL_SA_PASSWORD can't be used. This pilot kit accepts only plain ASCII characters in" \
+            "it (no accented letters or emoji); that is the kit's own restriction, not SQL Server's." \
+            "It also must not contain a semicolon, a quote or a control character, start with '=', or" \
+            "start or end with a space, because the kit puts it into SQL Server connection strings." \
+            "Choose another value in .env. If SQL Server has already initialized its database with the" \
+            "old value, also run ./reset.sh, which deletes the kit's data. Nothing was started."
     [ "$KIT_MODEL_MSSQL_SA_PASSWORD_STRONG" = true ] ||
-        kit_die "MSSQL_SA_PASSWORD is too weak: SQL Server would refuse it. Set one in .env with at" \
-            "least 8 characters, from three of uppercase, lowercase, digits and symbols. Nothing was" \
-            "started."
+        kit_die "MSSQL_SA_PASSWORD doesn't meet SQL Server's rules: it needs 8 to 128 characters, from" \
+            "three of uppercase, lowercase, digits and symbols. Choose another value in .env. Nothing" \
+            "was started."
     _kit_mssql_db_name_valid "$KIT_MODEL_MSSQL_DB_NAME" ||
-        kit_die "MSSQL_DB_NAME must be 1-128 letters (A-Z, a-z), digits or underscores; Compose" \
-            "resolved '$KIT_MODEL_MSSQL_DB_NAME'. Set it in .env. Nothing was started."
+        kit_die "MSSQL_DB_NAME must be 1-123 letters (A-Z, a-z), digits or underscores, and not a name" \
+            "SQL Server reserves, such as master or model; Compose resolved" \
+            "'$KIT_MODEL_MSSQL_DB_NAME'. Set it in .env. Nothing was started."
 }
 
 # kit_accept_sql_server_license <option-given:true|false> -- DMS-1740 decision 11: every SQL Server

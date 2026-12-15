@@ -133,18 +133,24 @@ These apply only with `DATABASE_ENGINE=mssql`; see
 - **`start` says `MSSQL_BASE_IMAGE is empty`, `SQLCMD_VERSION or SQLCMD_SHA256 is empty`, or
   `MSSQL_SA_PASSWORD is empty`.** Your `.env` predates the SQL Server option. Copy into `.env` the
   SQL Server section of `.env.example` and the `SQLCMD_VERSION` and `SQLCMD_SHA256` lines from its
-  "Pinned images and tools" section. Set your own `MSSQL_SA_PASSWORD`: at least 8 characters, from
+  "Pinned images and tools" section. Set your own `MSSQL_SA_PASSWORD`: 8 to 128 characters, from
   three of uppercase, lowercase, digits, and symbols, within the limits in the next item.
-- **`start` says `MSSQL_SA_PASSWORD can't be used`.** The kit puts the `sa` password into SQL Server
-  connection strings, which can't carry a semicolon, a quote, or a control character, a leading
-  `=`, or a leading or trailing space. Choose a value without them in `.env`. If SQL Server has
-  already initialized its database with the old value, also run `./reset.sh`, which deletes the
-  kit's data (SQL Server keeps the password it was first given).
-- **`start` says `MSSQL_SA_PASSWORD is too weak`.** SQL Server refuses an `sa` password with fewer than
-  8 characters, or without three of uppercase, lowercase, digits, and symbols. Choose a stronger one
-  in `.env`.
-- **`start` says `MSSQL_DB_NAME must be 1-128 letters (A-Z, a-z), digits or underscores`.** Rename the
-  database in `.env`, for example `pilot_2027` instead of `pilot-2027`.
+- **`start` says `MSSQL_SA_PASSWORD can't be used`.** The kit accepts only plain ASCII characters in
+  the `sa` password: no accented letters or emoji. This is the kit's own restriction. SQL Server
+  accepts some of those passwords, but the kit's scripts can't check them reliably before a reset
+  deletes your data. The kit also puts the password into SQL Server connection strings, which can't
+  carry a semicolon, a quote, or a control character, a leading `=`, or a leading or trailing space.
+  Choose a value without any of these in `.env`. If SQL Server has already initialized its database
+  with the old value, also run `./reset.sh`, which deletes the kit's data (SQL Server keeps the
+  password it was first given).
+- **`start` says `MSSQL_SA_PASSWORD doesn't meet SQL Server's rules`.** SQL Server refuses an `sa`
+  password with fewer than 8 or more than 128 characters, or without three of uppercase, lowercase,
+  digits, and symbols. Choose another one in `.env`.
+- **`start` says `MSSQL_DB_NAME must be 1-123 letters (A-Z, a-z), digits or underscores, and not a name
+  SQL Server reserves`.** Rename the database in `.env`, for example `pilot_2027` instead of
+  `pilot-2027`. The reserved names, in any letter case, are SQL Server's system databases (`master`,
+  `model`, `msdb`, `tempdb`, and `mssqlsystemresource`) and Windows device names such as `con` and
+  `aux`. A longer name that contains one, such as `master_data`, is fine.
 - **`start` says the project `already holds a PostgreSQL database` (or `a SQL Server database`).**
   You selected one engine while the other engine's database still exists. Switching engines needs a
   reset, which deletes all of the kit's data: run `./reset.sh`, then start with the engine you want.

@@ -28,7 +28,8 @@ The base image is `MSSQL_BASE_IMAGE` from `.env`: a SQL Server 2025 image from `
 pinned by tag and digest. The kit adds one file, [`entrypoint.sh`](entrypoint.sh), which replaces
 the base image's entrypoint and, on every start:
 
-1. checks `MSSQL_DB_NAME` (letters, digits, and underscores) and that `MSSQL_SA_PASSWORD` is set;
+1. checks `MSSQL_DB_NAME` (1-123 letters, digits, and underscores, and not a name SQL Server reserves,
+   such as `master`) and that `MSSQL_SA_PASSWORD` is set;
 2. starts a background job that waits for SQL Server, creates the database `MSSQL_DB_NAME` if it is
    missing, and turns on `READ_COMMITTED_SNAPSHOT` and `ALLOW_SNAPSHOT_ISOLATION` where they are
    off. It retries for up to 300 seconds and logs each step with a `[kit-sqlserver]` prefix;

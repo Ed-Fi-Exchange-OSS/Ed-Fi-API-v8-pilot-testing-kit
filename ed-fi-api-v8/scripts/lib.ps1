@@ -52,9 +52,10 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
     Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256
-                                          or MSSQL_SA_PASSWORD is empty, MSSQL_SA_PASSWORD can't go
-                                          into a connection string or is too weak for SQL Server, or
-                                          MSSQL_DB_NAME isn't 1-128 letters, digits or underscores
+                                          or MSSQL_SA_PASSWORD is empty, MSSQL_SA_PASSWORD has a
+                                          character the kit doesn't accept or doesn't meet SQL
+                                          Server's rules, or MSSQL_DB_NAME isn't 1-123 letters,
+                                          digits or underscores or is a name SQL Server reserves
     Confirm-KitSqlServerLicense [-Accepted]
                                           show the license link and ask; fatal unless accepted
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
@@ -576,7 +577,7 @@ function Stop-KitComposeConfigError {
 #                        pins of a SQL Server tools build) are both non-empty
 #   MssqlDbName          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   MssqlSaPasswordSet   db's MSSQL_SA_PASSWORD is non-empty
-#   MssqlSaPasswordOk    db's MSSQL_SA_PASSWORD can go into a SQL Server connection string
+#   MssqlSaPasswordOk    db's MSSQL_SA_PASSWORD has only characters the kit accepts
 #                        (Test-KitMssqlPasswordUsable)
 #   MssqlSaPasswordStrong
 #                        it meets SQL Server's sa password rule (Test-KitMssqlPasswordStrong); the
@@ -740,41 +741,48 @@ function Assert-KitSqlServerRequired {
             'SQL Server tools image adds). Nothing was started.')
     }
     if (-not $Model.MssqlSaPasswordSet) {
-        Stop-KitWithError ('MSSQL_SA_PASSWORD is empty. Set it in .env (at least 8 characters, from ' +
+        Stop-KitWithError ('MSSQL_SA_PASSWORD is empty. Set it in .env (8 to 128 characters, from ' +
             'three of uppercase, lowercase, digits and symbols). Nothing was started.')
     }
     if (-not $Model.MssqlSaPasswordOk) {
-        Stop-KitWithError ("MSSQL_SA_PASSWORD can't be used: the kit puts it into SQL Server connection " +
-            "strings, so it must not contain a semicolon, a quote or a control character, start with '=', " +
-            'or start or end with a space. Choose another value in .env. If SQL Server has already ' +
-            "initialized its database with the old value, also run ./reset.ps1, which deletes the kit's " +
-            'data. Nothing was started.')
+        Stop-KitWithError ("MSSQL_SA_PASSWORD can't be used. This pilot kit accepts only plain ASCII " +
+            "characters in it (no accented letters or emoji); that is the kit's own restriction, not SQL " +
+            "Server's. It also must not contain a semicolon, a quote or a control character, start with " +
+            "'=', or start or end with a space, because the kit puts it into SQL Server connection " +
+            'strings. Choose another value in .env. If SQL Server has already initialized its database ' +
+            "with the old value, also run ./reset.ps1, which deletes the kit's data. Nothing was started.")
     }
     if (-not $Model.MssqlSaPasswordStrong) {
-        Stop-KitWithError ('MSSQL_SA_PASSWORD is too weak: SQL Server would refuse it. Set one in .env ' +
-            'with at least 8 characters, from three of uppercase, lowercase, digits and symbols. ' +
-            'Nothing was started.')
+        Stop-KitWithError ("MSSQL_SA_PASSWORD doesn't meet SQL Server's rules: it needs 8 to 128 " +
+            'characters, from three of uppercase, lowercase, digits and symbols. Choose another value in ' +
+            '.env. Nothing was started.')
     }
-    # The rule sqlserver/entrypoint.sh enforces in the container. -cmatch and \z: -match would also accept
-    # the Kelvin sign as a K, and $ a trailing line break.
-    if ($Model.MssqlDbName -cnotmatch '^[A-Za-z0-9_]{1,128}\z') {
-        Stop-KitWithError ('MSSQL_DB_NAME must be 1-128 letters (A-Z, a-z), digits or underscores; Compose ' +
-            "resolved '$($Model.MssqlDbName)'. Set it in .env. Nothing was started.")
+    # The rule sqlserver/entrypoint.sh enforces in the container; lib.sh's _kit_mssql_db_name_valid explains
+    # the length and the reserved names. -cnotmatch and \z: -notmatch would also accept the Kelvin sign as a
+    # K, and $ a trailing line break. The reserved names match in any letter case.
+    $reserved = '^(master|model|msdb|tempdb|mssqlsystemresource|con|prn|aux|nul|com[1-9]|lpt[1-9])\z'
+    if ($Model.MssqlDbName -cnotmatch '^[A-Za-z0-9_]{1,123}\z' -or $Model.MssqlDbName -match $reserved) {
+        Stop-KitWithError ('MSSQL_DB_NAME must be 1-123 letters (A-Z, a-z), digits or underscores, and not ' +
+            'a name SQL Server reserves, such as master or model; Compose resolved ' +
+            "'$($Model.MssqlDbName)'. Set it in .env. Nothing was started.")
     }
 }
 
-# Test-KitMssqlPasswordUsable -Value V -- true if V can go unquoted into the kit's SQL Server
-# connection strings (compose.db-mssql.env, init/db-mssql.sh). Microsoft.Data.SqlClient can't parse a
-# value with ';' in it, a leading or trailing quote, a leading '=' (read as an escaped '=' in the
-# key), or some control characters, and it trims leading and trailing spaces. So, identically in
-# lib.sh's _kit_mssql_password_usable: no semicolon, single or double quote, or ASCII control
-# character (0x00-0x1F, 0x7F) anywhere, no leading '=', and no leading or trailing space. The rule is
-# all ASCII on purpose: Get-KitComposeModel decodes Compose's UTF-8 output with the console code page
-# (437 on a default Windows console), which garbles only non-ASCII characters, and lib.sh checks the
-# value as YAML without decoding it (a quote is refused anywhere so YAML's quoting can't matter).
+# Test-KitMssqlPasswordUsable -Value V -- true if V has only characters the kit accepts. It goes
+# unquoted into the kit's SQL Server connection strings (compose.db-mssql.env, init/db-mssql.sh), and
+# Microsoft.Data.SqlClient can't parse a value with ';' in it, a leading or trailing quote, a leading
+# '=' (read as an escaped '=' in the key), or some control characters, and it trims leading and
+# trailing spaces. So, identically in lib.sh's _kit_mssql_password_usable: only printable ASCII
+# (0x20-0x7E), no semicolon, single or double quote anywhere, no leading '=', and no leading or trailing
+# space. ASCII only is the kit's own restriction: SQL Server accepts other characters, but
+# Get-KitComposeModel decodes Compose's UTF-8 output with the console code page (437 on a default
+# Windows console), which changes how many of them there seem to be, and lib.sh counts bytes. Neither
+# could tell whether SQL Server would take the value, and reset -Start would delete the data first.
+# lib.sh checks the value as YAML without decoding it (a quote is refused anywhere so YAML's quoting
+# can't matter).
 function Test-KitMssqlPasswordUsable {
     param([AllowEmptyString()][string] $Value)
-    if ($Value -cmatch '[;''"\x00-\x1F\x7F]') { return $false }
+    if ($Value -cmatch '[^\x20-\x7E]|[;''"]') { return $false }
     $ordinal = [StringComparison]::Ordinal
     if ($Value.StartsWith('=', $ordinal) -or $Value.StartsWith(' ', $ordinal) -or
         $Value.EndsWith(' ', $ordinal)) {
@@ -783,17 +791,15 @@ function Test-KitMssqlPasswordUsable {
     return $true
 }
 
-# Test-KitMssqlPasswordStrong -Value V -- false if V is sure to fail SQL Server's sa password rule: at
-# least 8 characters, from three of uppercase, lowercase, digits and symbols. A value with a non-ASCII
-# character passes unchecked: the console code page (see above) can change how many characters it seems
-# to have, and SQL Server itself still checks it. Compose writes each '$' of a value as '$$', which
-# counts as one character here. lib.sh's _kit_mssql_password_strong follows the same rule.
+# Test-KitMssqlPasswordStrong -Value V -- true if V, accepted by Test-KitMssqlPasswordUsable, meets SQL
+# Server's sa password rule: 8 to 128 characters, from three of uppercase, lowercase, digits and
+# symbols. Compose writes each '$' of a value as '$$', which counts as one character here. lib.sh's
+# _kit_mssql_password_strong follows the same rule.
 function Test-KitMssqlPasswordStrong {
     param([AllowEmptyString()][string] $Value)
-    if ($Value -cmatch '[^\x20-\x7E]') { return $true }
     $plain = $Value.Replace('$$', '$')
     $classes = @('[A-Z]', '[a-z]', '[0-9]', '[^A-Za-z0-9]' | Where-Object { $plain -cmatch $_ }).Count
-    return ($plain.Length -ge 8 -and $classes -ge 3)
+    return ($plain.Length -ge 8 -and $plain.Length -le 128 -and $classes -ge 3)
 }
 
 # Confirm-KitSqlServerLicense [-Accepted] -- DMS-1740 decision 11: every SQL Server start asks; the

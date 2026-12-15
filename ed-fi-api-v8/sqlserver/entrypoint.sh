@@ -34,8 +34,11 @@ die() {
 }
 
 db_name=${MSSQL_DB_NAME:-}
-if [[ ! $db_name =~ ^[A-Za-z0-9_]{1,128}$ ]]; then
-    die "MSSQL_DB_NAME '${db_name}' must be 1-128 letters, digits, or underscores. Set it in .env."
+# The same rule as start's: _kit_mssql_db_name_valid in scripts/lib.sh explains the length and the names.
+reserved='^(master|model|msdb|tempdb|mssqlsystemresource|con|prn|aux|nul|com[1-9]|lpt[1-9])$'
+if [[ ! $db_name =~ ^[A-Za-z0-9_]{1,123}$ || ${db_name,,} =~ $reserved ]]; then
+    die "MSSQL_DB_NAME '${db_name}' must be 1-123 letters, digits, or underscores, and not a name SQL" \
+        "Server reserves, such as master or model. Set it in .env."
 fi
 if [[ -z ${MSSQL_SA_PASSWORD:-} ]]; then
     die "MSSQL_SA_PASSWORD is empty. Set it in .env; ./start.sh (or .\\start.ps1) checks it before starting."

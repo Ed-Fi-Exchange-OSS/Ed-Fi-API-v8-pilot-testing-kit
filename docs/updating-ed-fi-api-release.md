@@ -52,10 +52,11 @@ Replace `<version>` with the release, for example `8.1.1`.
   ```
 
 - **`API_SCHEMA_SHA256`**, the hash of the Data Standard 5.2 `ApiSchema.json` inside the new API
-  image. `init-api-schema` refuses to start if it doesn't match:
+  image. `init-api-schema` refuses to start if it doesn't match. Git Bash needs
+  `MSYS_NO_PATHCONV=1`, or it rewrites the container path; it has no effect elsewhere:
 
   ```bash
-  docker run --rm --entrypoint sha256sum edfialliance/ed-fi-api:<version>@sha256:<digest> \
+  MSYS_NO_PATHCONV=1 docker run --rm --entrypoint sha256sum edfialliance/ed-fi-api:<version>@sha256:<digest> \
     /app/ApiSchema/Packages/EdFi.DataStandard52.ApiSchema/ApiSchema.json
   ```
 
