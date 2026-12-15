@@ -31,9 +31,9 @@ Starts the Ed-Fi API v8 pilot kit:
   3. Reads the configuration the way Compose resolves it (.env plus exported variables), and stops,
      changing nothing, if the selected database engine doesn't match an existing database: switching
      between PostgreSQL and SQL Server needs ./reset.sh first.
-  4. On SQL Server: checks MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and MSSQL_SA_PASSWORD,
-     and asks you to accept the SQL Server license terms. It asks on every SQL Server start; the
-     answer is never saved.
+  4. On SQL Server: checks MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256, MSSQL_SA_PASSWORD and
+     MSSQL_DB_NAME, and asks you to accept the SQL Server license terms. It asks on every SQL Server
+     start; the answer is never saved.
   5. Stops, naming the .env variables to change, if HTTPS_PORT, HTTP_PORT, or the database port
      (POSTGRES_PORT or MSSQL_PORT) is already in use on this host (PUBLIC_ORIGIN must carry the same
      port as HTTPS_PORT).
@@ -63,8 +63,12 @@ non-zero. Running ./start.sh again against an already-running stack exits 0 and 
 EOF
 }
 
+# An option given with an empty value is refused below, as start.ps1 refuses it, so "given" is tracked
+# apart from the value. After that check, an empty value means the option was left out.
 engine=""
+engine_given=false
 template=""
+template_given=false
 accept_eula=false
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -74,10 +78,12 @@ while [ $# -gt 0 ]; do
                 kit_die "--database-engine requires a value (postgresql or mssql)"
             }
             engine="$2"
+            engine_given=true
             shift 2
             ;;
         --database-engine=*)
             engine="${1#*=}"
+            engine_given=true
             shift
             ;;
         --template)
@@ -86,10 +92,12 @@ while [ $# -gt 0 ]; do
                 kit_die "--template requires a value (minimal or populated)"
             }
             template="$2"
+            template_given=true
             shift 2
             ;;
         --template=*)
             template="${1#*=}"
+            template_given=true
             shift
             ;;
         --accept-sql-server-eula)
@@ -107,11 +115,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ -n "$engine" ] && [ "$engine" != "postgresql" ] && [ "$engine" != "mssql" ]; then
+if [ "$engine_given" = true ] && [ "$engine" != "postgresql" ] && [ "$engine" != "mssql" ]; then
     usage >&2
     kit_die "--database-engine must be 'postgresql' or 'mssql', got '$engine'"
 fi
-if [ -n "$template" ] && [ "$template" != "minimal" ] && [ "$template" != "populated" ]; then
+if [ "$template_given" = true ] && [ "$template" != "minimal" ] && [ "$template" != "populated" ]; then
     usage >&2
     kit_die "--template must be 'minimal' or 'populated', got '$template'"
 fi

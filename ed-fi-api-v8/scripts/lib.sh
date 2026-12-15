@@ -36,8 +36,11 @@
 #                                     KIT_MODEL_DB_PORT, KIT_MODEL_DB_IMAGE, KIT_MODEL_HTTPS_PORT,
 #                                     KIT_MODEL_HTTP_PORT, KIT_MODEL_NGINX_ADDRESS,
 #                                     KIT_MODEL_PUBLIC_ORIGIN, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
-#                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_MSSQL_SA_PASSWORD_SET and
-#                                     KIT_MODEL_MSSQL_SA_PASSWORD_OK; kit_die on an invalid field
+#                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_MSSQL_DB_NAME,
+#                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET, KIT_MODEL_MSSQL_SA_PASSWORD_OK
+#                                     and KIT_MODEL_MSSQL_SA_PASSWORD_STRONG; kit_die on an invalid
+#                                     field, or if Compose can't read the configuration (without
+#                                     Compose's own message, which can contain a secret)
 #   (The checks below that take no project or engine read them, and every value they check, from
 #   the last kit_compose_model, never from .env directly.)
 #   kit_check_exported_options <engine-option> <template-option>
@@ -46,8 +49,9 @@
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
 #   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE, SQLCMD_VERSION,
-#                                     SQLCMD_SHA256 or MSSQL_SA_PASSWORD is empty, or
-#                                     MSSQL_SA_PASSWORD can't go into a connection string
+#                                     SQLCMD_SHA256 or MSSQL_SA_PASSWORD is empty, MSSQL_SA_PASSWORD
+#                                     can't go into a connection string or is too weak for SQL Server,
+#                                     or MSSQL_DB_NAME isn't 1-128 letters, digits or underscores
 #   kit_accept_sql_server_license <option-given:true|false>
 #                                     show the license link and ask; kit_die unless accepted
 #   kit_remove_engine_volumes <project>
@@ -490,6 +494,70 @@ _kit_mssql_password_usable() {
     return 0
 }
 
+# _kit_mssql_password_strong <yaml-scalar> -- succeeds unless the value, given as for
+# _kit_mssql_password_usable, is sure to fail SQL Server's sa password rule: at least 8 characters,
+# from three of uppercase, lowercase, digits and symbols. A value with a non-ASCII character passes
+# unchecked: PowerShell's decoding of Compose's output can change how many characters it seems to have
+# (see Test-KitMssqlPasswordStrong in lib.ps1, which follows the same rule), and SQL Server itself
+# still checks it. Compose writes each '$' of a value as '$$', which counts as one character here.
+# LC_ALL=C, for this function only, makes ranges such as A-Z exact.
+_kit_mssql_password_strong() {
+    local LC_ALL=C
+    local v="$1" classes=0
+    case "$v" in
+        \"*\")
+            v="${v:1:${#v}-2}"
+            v="${v//\\\\/!}"
+            case "$v" in *\\*) return 0 ;; esac # an escaped non-ASCII character
+            ;;
+        \'*\') v="${v:1:${#v}-2}" ;;
+    esac
+    case "$v" in *[!\ -~]*) return 0 ;; esac
+    v="${v//\$\$/!}"
+    case "$v" in *[A-Z]*) classes=$((classes + 1)) ;; esac
+    case "$v" in *[a-z]*) classes=$((classes + 1)) ;; esac
+    case "$v" in *[0-9]*) classes=$((classes + 1)) ;; esac
+    case "$v" in *[!A-Za-z0-9]*) classes=$((classes + 1)) ;; esac
+    [ "${#v}" -ge 8 ] && [ "$classes" -ge 3 ]
+}
+
+# _kit_mssql_db_name_valid <name> -- succeeds if <name> is 1-128 ASCII letters, digits or underscores,
+# the rule sqlserver/entrypoint.sh enforces in the container. LC_ALL=C because in a locale such as
+# en_US.UTF-8 bash's [A-Z] also matches accented letters, which the container refuses.
+_kit_mssql_db_name_valid() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9_]{1,128}$ ]]
+}
+
+# _kit_compose_config_failed <stderr> -- kit_die: `docker compose config` failed. Compose's errors about
+# .env quote the line they can't parse, and its warnings name the text after a '$', so either can print
+# part of a password (NFR-SEC-3). Only what is known to be safe is shown, rebuilt from the recognized
+# message, and everything else gets fixed text. The wording is the same as Stop-KitComposeConfigError
+# in lib.ps1.
+_kit_compose_config_failed() {
+    local err missing port
+    err=$(printf '%s\n' "$1" | tr -d '\r')
+    # The engine picks the included compose.db-<engine>.yml. The kit's own two exist, so an error that
+    # names one of those is about something else.
+    if printf '%s\n' "$err" | grep -vE 'compose\.db-(postgresql|mssql)\.' |
+        grep -q 'compose\.db-.*\.yml'; then
+        kit_die "DATABASE_ENGINE must be postgresql or mssql (lowercase). Fix it in .env (or the" \
+            "environment) and run again."
+    fi
+    # Every ${NAME:?...} in the Compose files says "NAME must be set in .env".
+    missing=$(printf '%s\n' "$err" |
+        sed -nE 's/^(.* )?required variable ([A-Z0-9_]+) is missing a value: \2 must be set in \.env$/\2/p' |
+        head -n1)
+    [ -z "$missing" ] || kit_die "$missing must be set in .env."
+    port=$(printf '%s\n' "$err" | sed -nE 's/^invalid hostPort: ([^ ]+)$/\1/p' | head -n1)
+    [ -z "$port" ] || kit_die "A port in .env is not a valid port number: $port."
+    kit_die "Compose could not read .env or a Compose file. Its message isn't shown here because it can" \
+        "contain a value from .env, such as a password. Likely causes in .env: a quote that is never" \
+        "closed, a line with no '=', text after a closing quote, or '\${' in a value (write '\$' as" \
+        "'\$\$'). To see the message, run 'docker compose config -q' in $KIT_DIR, and don't share its" \
+        "output."
+}
+
 # kit_compose_model [NAME=value | -NAME ...] -- reads Compose's resolved model, from KIT_DIR, in
 # this process's environment plus the given per-call values (which outrank .env, even inside .env
 # interpolation; -NAME removes NAME for this read only), and sets:
@@ -509,16 +577,21 @@ _kit_mssql_password_usable() {
 #   KIT_MODEL_SQLCMD_PINS_SET        true/false: init-identity's SQLCMD_VERSION and SQLCMD_SHA256
 #                                    build args (the go-sqlcmd pins of a SQL Server tools build) are
 #                                    both non-empty
+#   KIT_MODEL_MSSQL_DB_NAME          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
 #   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD can go into a SQL Server
-#                                    connection string (_kit_mssql_password_usable); the value itself
-#                                    is never kept
+#                                    connection string (_kit_mssql_password_usable)
+#   KIT_MODEL_MSSQL_SA_PASSWORD_STRONG
+#                                    true/false: it meets SQL Server's sa password rule
+#                                    (_kit_mssql_password_strong); the value itself is never kept
 # With no .env yet, it reads .env.example instead (--env-file is honored only when ./.env is
-# missing). Every field is validated on every read; anything else is fatal, naming the setting.
+# missing). Every field is validated on every read; anything else is fatal, naming the setting. If
+# Compose can't read the configuration, that is fatal too, without its message
+# (_kit_compose_config_failed).
 # The model holds secrets: it stays in a local variable, never logged or written to a file.
 # shellcheck disable=SC2120  # per-call values are optional; most callers pass none
 kit_compose_model() {
-    local model err rc errfile db_port_var
+    local model err rc errfile db_port_var sa_password
     local -a env_args=()
     [ -f "$(_kit_env_file)" ] || env_args=(--env-file .env.example)
     errfile=$(mktemp "${TMPDIR:-/tmp}/kit-model.XXXXXX")
@@ -539,13 +612,7 @@ kit_compose_model() {
     err=$(cat "$errfile")
     rm -f "$errfile"
     if [ "$rc" -ne 0 ] || [ -z "$model" ]; then
-        if printf '%s' "$err" | grep -q 'compose\.db-'; then
-            printf 'ERROR: DATABASE_ENGINE must be postgresql or mssql (lowercase). Compose said:\n' >&2
-        else
-            printf 'ERROR: Compose could not read the kit configuration (.env). Compose said:\n' >&2
-        fi
-        printf '%s\n' "$err" | sed 's/^/  /' >&2
-        exit 1
+        _kit_compose_config_failed "$err"
     fi
 
     KIT_MODEL_PROJECT=$(_kit_model_field "$model" - 0 name)
@@ -566,11 +633,15 @@ kit_compose_model() {
     KIT_MODEL_SQLCMD_PINS_SET=false
     [ -n "$(_kit_model_field "$model" init-identity 8 SQLCMD_VERSION)" ] &&
         [ -n "$(_kit_model_field "$model" init-identity 8 SQLCMD_SHA256)" ] && KIT_MODEL_SQLCMD_PINS_SET=true
+    KIT_MODEL_MSSQL_DB_NAME=$(_kit_model_field "$model" db 6 MSSQL_DB_NAME)
     KIT_MODEL_MSSQL_SA_PASSWORD_SET=false
     [ -n "$(_kit_model_field "$model" db 6 MSSQL_SA_PASSWORD)" ] && KIT_MODEL_MSSQL_SA_PASSWORD_SET=true
+    sa_password=$(_kit_model_field "$model" db 6 MSSQL_SA_PASSWORD raw)
     KIT_MODEL_MSSQL_SA_PASSWORD_OK=true
-    _kit_mssql_password_usable "$(_kit_model_field "$model" db 6 MSSQL_SA_PASSWORD raw)" ||
-        KIT_MODEL_MSSQL_SA_PASSWORD_OK=false
+    _kit_mssql_password_usable "$sa_password" || KIT_MODEL_MSSQL_SA_PASSWORD_OK=false
+    KIT_MODEL_MSSQL_SA_PASSWORD_STRONG=true
+    _kit_mssql_password_strong "$sa_password" || KIT_MODEL_MSSQL_SA_PASSWORD_STRONG=false
+    sa_password=""
     model=""
 
     [[ "$KIT_MODEL_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
@@ -676,6 +747,13 @@ kit_check_mssql_required() {
             "start or end with a space. Choose another value in .env. If SQL Server has already" \
             "initialized its database with the old value, also run ./reset.sh, which deletes the" \
             "kit's data. Nothing was started."
+    [ "$KIT_MODEL_MSSQL_SA_PASSWORD_STRONG" = true ] ||
+        kit_die "MSSQL_SA_PASSWORD is too weak: SQL Server would refuse it. Set one in .env with at" \
+            "least 8 characters, from three of uppercase, lowercase, digits and symbols. Nothing was" \
+            "started."
+    _kit_mssql_db_name_valid "$KIT_MODEL_MSSQL_DB_NAME" ||
+        kit_die "MSSQL_DB_NAME must be 1-128 letters (A-Z, a-z), digits or underscores; Compose" \
+            "resolved '$KIT_MODEL_MSSQL_DB_NAME'. Set it in .env. Nothing was started."
 }
 
 # kit_accept_sql_server_license <option-given:true|false> -- DMS-1740 decision 11: every SQL Server

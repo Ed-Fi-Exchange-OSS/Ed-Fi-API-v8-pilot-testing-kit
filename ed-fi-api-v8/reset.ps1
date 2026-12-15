@@ -33,8 +33,9 @@
       - HTTPS_PORT and PUBLIC_ORIGIN, as Compose resolves them (.env plus session values), must
         agree: PUBLIC_ORIGIN carries HTTPS_PORT's port (none, or :443, for 443);
       - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
-        MSSQL_SA_PASSWORD must be set and the password usable, and with input redirected (no one to
-        ask about the SQL Server license), -AcceptSqlServerEula is needed.
+        MSSQL_SA_PASSWORD must be set, the password usable and strong enough for SQL Server, and
+        MSSQL_DB_NAME 1-128 letters, digits or underscores; and with input redirected (no one to ask
+        about the SQL Server license), -AcceptSqlServerEula is needed.
     Without -Start, none of that applies.
 
 .PARAMETER Force

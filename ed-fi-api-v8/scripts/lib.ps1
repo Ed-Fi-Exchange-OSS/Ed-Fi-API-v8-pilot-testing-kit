@@ -40,8 +40,10 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           hashtable H) into an object with Project, Engine, Template,
                                           DbPort, DbImage, HttpsPort, HttpPort, NginxAddress,
                                           PublicOrigin, MssqlBaseImageSet, SqlcmdPinsSet,
-                                          MssqlSaPasswordSet and MssqlSaPasswordOk; fatal on an
-                                          invalid field
+                                          MssqlDbName, MssqlSaPasswordSet, MssqlSaPasswordOk and
+                                          MssqlSaPasswordStrong; fatal on an invalid field, or if
+                                          Compose can't read the configuration (without Compose's own
+                                          message, which can contain a secret)
     (The checks below that take -Model read every value they check from it, never from .env
     directly.)
     Assert-KitSessionOption -Engine E -Template T
@@ -50,8 +52,9 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
     Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256
-                                          or MSSQL_SA_PASSWORD is empty, or MSSQL_SA_PASSWORD can't
-                                          go into a connection string
+                                          or MSSQL_SA_PASSWORD is empty, MSSQL_SA_PASSWORD can't go
+                                          into a connection string or is too weak for SQL Server, or
+                                          MSSQL_DB_NAME isn't 1-128 letters, digits or underscores
     Confirm-KitSqlServerLicense [-Accepted]
                                           show the license link and ask; fatal unless accepted
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
@@ -515,6 +518,43 @@ function Get-KitModelPortField {
     }
 }
 
+# Stop-KitComposeConfigError -Lines L -- fatal: `docker compose config` failed, with stderr lines L.
+# Compose's errors about .env quote the line they can't parse, and its warnings name the text after a
+# '$', so either can print part of a password (NFR-SEC-3). Only what is known to be safe is shown,
+# rebuilt from the recognized message, and everything else gets fixed text. The wording is the same as
+# _kit_compose_config_failed in lib.sh.
+function Stop-KitComposeConfigError {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only writes to stderr and exits; the Stop- verb triggers this rule but no state is mutated.')]
+    param([string[]] $Lines = @())
+    $Lines = @($Lines | ForEach-Object { "$_" -split '\r?\n' })
+    # The engine picks the included compose.db-<engine>.yml. The kit's own two exist, so an error that
+    # names one of those is about something else.
+    if (@($Lines | Where-Object {
+                $_ -cnotmatch 'compose\.db-(postgresql|mssql)\.' -and $_ -cmatch 'compose\.db-.*\.yml'
+            }).Count -gt 0) {
+        Stop-KitWithError ('DATABASE_ENGINE must be postgresql or mssql (lowercase). Fix it in .env (or ' +
+            'the environment) and run again.')
+    }
+    # Every ${NAME:?...} in the Compose files says "NAME must be set in .env".
+    $required = '^(?:.* )?required variable ([A-Z0-9_]+) is missing a value: \1 must be set in \.env$'
+    foreach ($line in $Lines) {
+        if ($line -cmatch $required) {
+            Stop-KitWithError "$($Matches[1]) must be set in .env."
+        }
+    }
+    foreach ($line in $Lines) {
+        if ($line -cmatch '^invalid hostPort: ([^ ]+)$') {
+            Stop-KitWithError "A port in .env is not a valid port number: $($Matches[1])."
+        }
+    }
+    Stop-KitWithError ("Compose could not read .env or a Compose file. Its message isn't shown here " +
+        'because it can contain a value from .env, such as a password. Likely causes in .env: a quote ' +
+        "that is never closed, a line with no '=', text after a closing quote, or '`${' in a value " +
+        "(write '`$' as '`$`$'). To see the message, run 'docker compose config -q' in $script:KitDir, " +
+        "and don't share its output.")
+}
+
 # Get-KitComposeModel [-Values H] -- reads Compose's resolved model, from $KitDir, in this process's
 # environment plus the per-call values in hashtable H (which outrank .env, even inside .env
 # interpolation; a $null value removes that variable for this read only), and returns an object
@@ -534,11 +574,17 @@ function Get-KitModelPortField {
 #   MssqlBaseImageSet    db's MSSQL_BASE_IMAGE build arg is non-empty
 #   SqlcmdPinsSet        init-identity's SQLCMD_VERSION and SQLCMD_SHA256 build args (the go-sqlcmd
 #                        pins of a SQL Server tools build) are both non-empty
+#   MssqlDbName          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   MssqlSaPasswordSet   db's MSSQL_SA_PASSWORD is non-empty
 #   MssqlSaPasswordOk    db's MSSQL_SA_PASSWORD can go into a SQL Server connection string
-#                        (Test-KitMssqlPasswordUsable); the value itself is never kept
+#                        (Test-KitMssqlPasswordUsable)
+#   MssqlSaPasswordStrong
+#                        it meets SQL Server's sa password rule (Test-KitMssqlPasswordStrong); the
+#                        value itself is never kept
 # With no .env yet, it reads .env.example instead (--env-file is honored only when ./.env is
-# missing). Every field is validated on every read; anything else is fatal, naming the setting.
+# missing). Every field is validated on every read; anything else is fatal, naming the setting. If
+# Compose can't read the configuration, that is fatal too, without its message
+# (Stop-KitComposeConfigError).
 # The model holds secrets: it stays in a local variable, never logged or written to a file.
 function Get-KitComposeModel {
     param([hashtable] $Values = @{})
@@ -565,14 +611,7 @@ function Get-KitComposeModel {
     }
     $json = $null
     if ($null -eq $model) {
-        if (($errors -join "`n") -match 'compose\.db-') {
-            [Console]::Error.WriteLine('ERROR: DATABASE_ENGINE must be postgresql or mssql (lowercase). Compose said:')
-        }
-        else {
-            [Console]::Error.WriteLine('ERROR: Compose could not read the kit configuration (.env). Compose said:')
-        }
-        foreach ($line in $errors) { [Console]::Error.WriteLine("  $line") }
-        exit 1
+        Stop-KitComposeConfigError -Lines $errors
     }
 
     $saPassword = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD')
@@ -595,8 +634,10 @@ function Get-KitComposeModel {
         CsPathBase         = Get-KitMapValue $model ($nginxEnvironment + 'CONFIGURATION_SERVICE_PATH_BASE')
         MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
         SqlcmdPinsSet      = $sqlcmdPinsSet
+        MssqlDbName        = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_DB_NAME')
         MssqlSaPasswordSet = [bool]$saPassword
         MssqlSaPasswordOk  = Test-KitMssqlPasswordUsable -Value $saPassword
+        MssqlSaPasswordStrong = Test-KitMssqlPasswordStrong -Value $saPassword
     }
     $saPassword = $null
     $model = $null
@@ -709,6 +750,17 @@ function Assert-KitSqlServerRequired {
             "initialized its database with the old value, also run ./reset.ps1, which deletes the kit's " +
             'data. Nothing was started.')
     }
+    if (-not $Model.MssqlSaPasswordStrong) {
+        Stop-KitWithError ('MSSQL_SA_PASSWORD is too weak: SQL Server would refuse it. Set one in .env ' +
+            'with at least 8 characters, from three of uppercase, lowercase, digits and symbols. ' +
+            'Nothing was started.')
+    }
+    # The rule sqlserver/entrypoint.sh enforces in the container. -cmatch and \z: -match would also accept
+    # the Kelvin sign as a K, and $ a trailing line break.
+    if ($Model.MssqlDbName -cnotmatch '^[A-Za-z0-9_]{1,128}\z') {
+        Stop-KitWithError ('MSSQL_DB_NAME must be 1-128 letters (A-Z, a-z), digits or underscores; Compose ' +
+            "resolved '$($Model.MssqlDbName)'. Set it in .env. Nothing was started.")
+    }
 }
 
 # Test-KitMssqlPasswordUsable -Value V -- true if V can go unquoted into the kit's SQL Server
@@ -729,6 +781,19 @@ function Test-KitMssqlPasswordUsable {
         return $false
     }
     return $true
+}
+
+# Test-KitMssqlPasswordStrong -Value V -- false if V is sure to fail SQL Server's sa password rule: at
+# least 8 characters, from three of uppercase, lowercase, digits and symbols. A value with a non-ASCII
+# character passes unchecked: the console code page (see above) can change how many characters it seems
+# to have, and SQL Server itself still checks it. Compose writes each '$' of a value as '$$', which
+# counts as one character here. lib.sh's _kit_mssql_password_strong follows the same rule.
+function Test-KitMssqlPasswordStrong {
+    param([AllowEmptyString()][string] $Value)
+    if ($Value -cmatch '[^\x20-\x7E]') { return $true }
+    $plain = $Value.Replace('$$', '$')
+    $classes = @('[A-Z]', '[a-z]', '[0-9]', '[^A-Za-z0-9]' | Where-Object { $plain -cmatch $_ }).Count
+    return ($plain.Length -ge 8 -and $classes -ge 3)
 }
 
 # Confirm-KitSqlServerLicense [-Accepted] -- DMS-1740 decision 11: every SQL Server start asks; the

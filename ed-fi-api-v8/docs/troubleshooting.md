@@ -140,6 +140,11 @@ These apply only with `DATABASE_ENGINE=mssql`; see
   `=`, or a leading or trailing space. Choose a value without them in `.env`. If SQL Server has
   already initialized its database with the old value, also run `./reset.sh`, which deletes the
   kit's data (SQL Server keeps the password it was first given).
+- **`start` says `MSSQL_SA_PASSWORD is too weak`.** SQL Server refuses an `sa` password with fewer than
+  8 characters, or without three of uppercase, lowercase, digits, and symbols. Choose a stronger one
+  in `.env`.
+- **`start` says `MSSQL_DB_NAME must be 1-128 letters (A-Z, a-z), digits or underscores`.** Rename the
+  database in `.env`, for example `pilot_2027` instead of `pilot-2027`.
 - **`start` says the project `already holds a PostgreSQL database` (or `a SQL Server database`).**
   You selected one engine while the other engine's database still exists. Switching engines needs a
   reset, which deletes all of the kit's data: run `./reset.sh`, then start with the engine you want.
