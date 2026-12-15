@@ -21,6 +21,10 @@ kit's own running `nginx` or `db` holds, so re-running `start` on a running stac
 listener bound only to some other address isn't seen; a conflict the check misses still surfaces as
 Compose's bind error.
 
+`start` also stops, naming both variables, if you gave two of these ports the same number on the same
+address. The database port shares an address with the NGINX ports when `BIND_ADDRESS` is `127.0.0.1` or
+`0.0.0.0`.
+
 Changing `HTTPS_PORT` also requires changing `PUBLIC_ORIGIN`, because the printed URLs, the saved
 credential files (token URL, `apiBaseUrl`, and `dataApiBaseUrl`), and the CORS origins are all built from
 `PUBLIC_ORIGIN`. For example, with `HTTPS_PORT=8443` set `PUBLIC_ORIGIN=https://localhost:8443`; with
@@ -214,12 +218,13 @@ confirmation; without either, it changes nothing and exits non-zero:
 
 With `--start`, reset first makes some of start's checks on the configuration, and stops before
 deleting anything if one fails. It refuses a `DATABASE_ENGINE` that is exported (or, in PowerShell,
-set in the session) but empty, and an `HTTPS_PORT` that `PUBLIC_ORIGIN` doesn't match (see [Port
-conflicts](#port-conflicts)), both as Compose resolves them, exported values included. On SQL Server
-it also checks the SQL Server settings, and with no terminal attached it needs
-`--accept-sql-server-eula` (PowerShell: `-AcceptSqlServerEula`), which it passes on to start. That
-option is accepted only together with `--start`. Start's other checks, such as a port another
-program holds or a pre-18 `POSTGRES_IMAGE`, still run only after the reset, when start runs.
+set in the session) but empty, an `HTTPS_PORT` that `PUBLIC_ORIGIN` doesn't match, and two of the kit's
+ports set to the same number on the same address (see [Port conflicts](#port-conflicts)), all as Compose
+resolves them, exported values included. On SQL Server it also checks the SQL Server settings, and with
+no terminal attached it needs `--accept-sql-server-eula` (PowerShell: `-AcceptSqlServerEula`), which it
+passes on to start. That option is accepted only together with `--start`. Start's other checks, such as
+a port another program holds or a pre-18 `POSTGRES_IMAGE`, still run only after the reset, when start
+runs.
 
 It removes the database volume (PostgreSQL's or SQL Server's), the ApiSchema volume, the Data
 Standard download cache, PGAdmin's data volume, and every file under `.runtime/` except `.gitkeep`
@@ -299,11 +304,18 @@ What happens when you pull a newer version of this kit into a folder where it al
      anything: set it in the new `.env` and start again.
 
 **This version** (the SQL Server option, still on Ed-Fi API 8.1.0) keeps the same images, so your
-`.env` and data keep working on PostgreSQL without any step. Two things need a reset, which deletes
-all of the kit's data:
+`.env` and data keep working on PostgreSQL, and a running API needs no step. Before you use
+`new-credential`, `smoke-test` or `bootstrap` again, run `start` once; it keeps your data. These
+scripts use a local tools image that has a new name in this version. Until it is built,
+`new-credential` and `smoke-test` stop with `has not been built yet: run start first`, and `bootstrap`
+fails with Docker's `No such image`. (To build only that image: `docker compose build init-identity`.)
+
+Two things need a reset, which deletes all of the kit's data:
 
 - **School years through 2050.** Kits set up before this version seeded school years only through
-  2037. Reset and start again to get 1991-2050.
+  2037. Reset and start again to get 1991-2050. Until you do, the smoke test fails its
+  `school-year-2050` step and exits non-zero. That means only that the year is missing, not that the
+  API is broken.
 - **Using SQL Server.** Reset, then either delete `.env` and run `./start.sh --database-engine mssql`
   (PowerShell: `.\start.ps1 -DatabaseEngine mssql`) for a fresh `.env` with every new setting, or keep
   your `.env` and first copy into it the SQL Server section and the `SQLCMD_VERSION` and

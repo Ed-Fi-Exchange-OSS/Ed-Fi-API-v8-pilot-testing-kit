@@ -26,8 +26,8 @@
        accept the SQL Server license terms. It asks on every SQL Server start; the answer is never saved
        to a file.
     5. Stops, naming the .env variables to change, if HTTPS_PORT, HTTP_PORT, or the database port
-       (POSTGRES_PORT or MSSQL_PORT) is already in use on this host (PUBLIC_ORIGIN must carry the
-       same port as HTTPS_PORT).
+       (POSTGRES_PORT or MSSQL_PORT) is already in use on this host, or if two of them are the
+       same port on the same address (PUBLIC_ORIGIN must carry the same port as HTTPS_PORT).
     6. Generates a local, self-signed TLS certificate under ssl/, if one doesn't exist yet.
     7. Creates .runtime/ and the NGINX log directory, if needed.
     8. Runs `docker compose up -d --build --wait`. On SQL Server this builds the database image on
@@ -146,6 +146,7 @@ else {
     Assert-KitDatabaseVolume -Model $launch
 }
 Assert-KitPublicOrigin -Model $launch
+Assert-KitPortsDistinct -Model $launch
 Assert-KitPortsFree -Model $launch
 
 # 6. Write the options, then re-read the model with no per-call values and without any

@@ -20,11 +20,16 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Assert-KitDockerRunning              docker on PATH and the daemon reachable, else fatal
     Assert-KitComposeAvailable           Compose 2.20+ available, else fatal
     Invoke-KitCompose <args...>          runs `docker compose <args...>` from $KitDir, streaming
-                                          output to the console; sets $LASTEXITCODE
-    Get-KitComposeOutput <args...>       same, but captures and returns stdout instead of streaming
-                                          it (for `ps`/`exec` queries the caller needs to parse)
-    Invoke-KitComposeTee <args...>       same as Invoke-KitCompose (streams stdout+stderr live, sets
-                                          $LASTEXITCODE), and also returns the output lines
+                                          output to the console, without Compose's warnings, which can
+                                          name part of a password; sets $LASTEXITCODE
+    Invoke-KitComposeStop                `docker compose stop`, printing neither those warnings nor
+                                          Compose's message about an unreadable .env; fatal on the
+                                          latter; sets $LASTEXITCODE
+    Get-KitComposeOutput <args...>       Invoke-KitCompose, but captures and returns stdout instead of
+                                          streaming it (for `ps`/`exec` queries the caller needs to parse)
+    Invoke-KitComposeTee <args...>       Invoke-KitCompose, but with Compose's warnings (streams
+                                          stdout+stderr live, sets $LASTEXITCODE), and also returns the
+                                          output lines
     Get-KitEnvValue -Name X [-Default Y] read a value from .env (or the default if unset/absent)
     Test-KitEnvHasKey -Name X            true if X= appears in .env
     Set-KitEnvValue -Name X -Value Y     replace or append X=Y in .env, only where that is
@@ -77,6 +82,9 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           Refuses (error) to generate new secrets if .env is missing
                                           but this kit's Docker volumes still exist.
     Assert-KitPublicOrigin -Model M      error unless PUBLIC_ORIGIN's port matches HTTPS_PORT
+    Assert-KitPortsDistinct -Model M     error, naming both variables, if two of HTTPS_PORT, HTTP_PORT
+                                          and the database port are the same port on overlapping
+                                          addresses
     Assert-KitPortsFree -Model M         error if HTTPS_PORT, HTTP_PORT, or the database port
                                           (POSTGRES_PORT or MSSQL_PORT) already accepts connections
                                           (unless the kit's own nginx/db is running); names the .env
@@ -170,6 +178,10 @@ function Assert-KitComposeAvailable {
 # global automatic variable that PowerShell sets after any native command regardless of the calling
 # function's scope, so it is already correct for the caller to check right after this returns --
 # neither this function nor its `finally` block needs to (or should) reassign it.
+# --log-level error: for a '$' in .env before a name that isn't set, Compose warns with that name, which can
+# be part of a password (NFR-SEC-3). Docker's log level silences only warnings. Invoke-KitComposeTee, for
+# start's `up`, keeps them: on SQL Server start has already refused such a value, and on PostgreSQL the
+# warning is the only sign that a value was shortened.
 # Deliberately a *simple* function (no param block): a param block with
 # [Parameter(ValueFromRemainingArguments)] makes PowerShell treat this as an advanced function,
 # which adds the common parameters (-Verbose, -Debug, ...) to its binding -- and then a bare `-v`
@@ -178,15 +190,31 @@ function Assert-KitComposeAvailable {
 function Invoke-KitCompose {
     Push-Location $script:KitDir
     try {
-        & docker compose @args
+        & docker --log-level error compose @args
     }
     finally {
         Pop-Location
     }
 }
 
-# Get-KitComposeOutput <args...> -- same, but captures stdout (stderr discarded) and returns it as
-# a string array, for callers that need to parse the result (`ps`, `exec ... psql`).
+# Invoke-KitComposeStop -- `docker compose stop` for stop.ps1. If .env can't be parsed, Compose's error
+# quotes the line, password included, so when the configuration doesn't load, Compose's output is held back
+# and a failure goes through Stop-KitComposeConfigError. `stop` is still tried then: with
+# COMPOSE_PROJECT_NAME set, Compose can find the containers by label without the configuration.
+# kit_compose_stop in lib.sh does the same. $LASTEXITCODE is Compose's.
+function Invoke-KitComposeStop {
+    $ErrorActionPreference = 'Continue' # native stderr is merged below; see Invoke-KitComposeTee
+    Get-KitComposeOutput config -q | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Invoke-KitCompose stop
+        return
+    }
+    $lines = @(Invoke-KitCompose stop 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) { Stop-KitComposeConfigError -Lines $lines }
+}
+
+# Get-KitComposeOutput <args...> -- Invoke-KitCompose, but captures stdout (stderr discarded) and
+# returns it as a string array, for callers that need to parse the result (`ps`, `exec ... psql`).
 # Simple function for the same reason as Invoke-KitCompose above.
 function Get-KitComposeOutput {
     # Defensive: 2>$null can still turn each stderr line into an ErrorRecord first, which must not
@@ -201,11 +229,11 @@ function Get-KitComposeOutput {
     }
 }
 
-# Invoke-KitComposeTee <args...> -- Invoke-KitCompose, with stdout and stderr (where Compose writes
-# its progress and errors) both shown live and also returned as string lines, so a failed
-# `up --wait` can be diagnosed from Compose's own messages afterwards. $LASTEXITCODE is Compose's,
-# as for Invoke-KitCompose. Since the output is now a pipe rather than a terminal, Compose shows its
-# plain (line-by-line) progress. Simple function for the same reason as Invoke-KitCompose above.
+# Invoke-KitComposeTee <args...> -- Invoke-KitCompose, but with Compose's warnings, and with stdout and
+# stderr (where Compose writes its progress and errors) both shown live and also returned as string
+# lines, so a failed `up --wait` can be diagnosed from Compose's own messages afterwards. $LASTEXITCODE
+# is Compose's, as for Invoke-KitCompose. Since the output is now a pipe rather than a terminal, Compose
+# shows its plain (line-by-line) progress. Simple function for the same reason as Invoke-KitCompose above.
 function Invoke-KitComposeTee {
     # With 2>&1, each stderr line arrives as an ErrorRecord. PowerShell 7.2 and later don't apply a
     # caller's $ErrorActionPreference = 'Stop' to native stderr, but older hosts made it terminating.
@@ -1030,6 +1058,31 @@ function Assert-KitPublicOrigin {
     $expected = if ($port -eq '443') { $base } else { "${base}:$port" }
     Stop-KitWithError ("HTTPS_PORT is $port but PUBLIC_ORIGIN is $origin, which implies port " +
         "$effective. Set PUBLIC_ORIGIN=$expected in $(Get-KitEnvFile) (or change HTTPS_PORT to match).")
+}
+
+# Assert-KitPortsDistinct -Model M -- two of the kit's own ports set to the same number:
+# Assert-KitPortsFree can't see that, because neither is in use yet, and Docker refuses the second one only
+# during `up`. NGINX publishes HTTPS_PORT and HTTP_PORT on one address, so those two always collide. The
+# database port is on 127.0.0.1, so it collides with them only when NGINX is there too or on 0.0.0.0; Docker
+# accepts the same port on 127.0.0.2, :: or ::1. Port 0 never collides: Docker picks a free port for each.
+function Assert-KitPortsDistinct {
+    param([Parameter(Mandatory)] $Model)
+    $https = @{ Name = 'HTTPS_PORT'; Port = "$($Model.HttpsPort)" }
+    $http = @{ Name = 'HTTP_PORT'; Port = "$($Model.HttpPort)" }
+    $dbVar = if ($Model.Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
+    $db = @{ Name = $dbVar; Port = "$($Model.DbPort)" }
+    $pairs = @(@{ A = $https; B = $http })
+    if ("$($Model.NginxAddress)" -in @('127.0.0.1', '0.0.0.0', '')) {
+        $pairs += @{ A = $https; B = $db }
+        $pairs += @{ A = $http; B = $db }
+    }
+    foreach ($pair in $pairs) {
+        $port = $pair.A.Port
+        if ($port -ceq $pair.B.Port -and $port -cne '0') {
+            Stop-KitWithError ("$($pair.A.Name) and $($pair.B.Name) are both $port, but each needs its own " +
+                "port. Change one of them in $(Get-KitEnvFile) (or the environment). Nothing was started.")
+        }
+    }
 }
 
 # Test-KitPortInUse -- true if something already accepts TCP connections at Address:Port. A

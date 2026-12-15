@@ -95,8 +95,10 @@ if ! docker image inspect "$TOOLS_IMAGE" >/dev/null 2>&1; then
     exit 1
 fi
 
+# --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+# of a password.
 if [ "$CHECK_EDORGS_ONLY" -eq 1 ]; then
-    exec docker compose run --rm --no-deps --user 0:0 tools \
+    exec docker --log-level error compose run --rm --no-deps --user 0:0 tools \
         sh /init/check-edorgs-http.sh
 fi
 
@@ -106,5 +108,5 @@ if [ ! -f "$SCRIPT_DIR/.runtime/bootstrap-credentials.json" ]; then
     exit 1
 fi
 
-exec docker compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$DEBUG" tools \
+exec docker --log-level error compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$DEBUG" tools \
     sh /init/smoke-test.sh

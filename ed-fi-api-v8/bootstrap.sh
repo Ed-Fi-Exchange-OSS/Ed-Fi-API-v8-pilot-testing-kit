@@ -52,7 +52,7 @@ kit_stack_running dms ||
 
 # --no-deps: without it, `run` also recreates any dependency whose settings changed. On SQL Server that is
 # db, because start sets MSSQL_ACCEPT_EULA only for its own `up`.
-kit_compose run --rm --no-deps init-bootstrap
+kit_compose_quiet run --rm --no-deps init-bootstrap
 
 kit_log ""
 kit_log "Bootstrap complete."

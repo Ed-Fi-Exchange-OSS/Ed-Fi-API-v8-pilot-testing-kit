@@ -166,7 +166,10 @@ try {
     }
 
     # Pass the kit folder's host path so the container can print an absolute "Saved to:" path.
-    docker compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$ScriptDir" tools sh /init/new-credential.sh @containerArgs
+    # --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+    # of a password.
+    docker --log-level error compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$ScriptDir" `
+        tools sh /init/new-credential.sh @containerArgs
     exit $LASTEXITCODE
 }
 finally {

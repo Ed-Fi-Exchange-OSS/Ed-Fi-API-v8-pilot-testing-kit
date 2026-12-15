@@ -94,8 +94,10 @@ try {
         exit 1
     }
 
+    # --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+    # of a password.
     if ($CheckEdorgsOnly) {
-        docker compose run --rm --no-deps --user 0:0 tools sh /init/check-edorgs-http.sh
+        docker --log-level error compose run --rm --no-deps --user 0:0 tools sh /init/check-edorgs-http.sh
         exit $LASTEXITCODE
     }
 
@@ -107,7 +109,7 @@ try {
     }
 
     $debugFlag = if ($DebugCredentials) { '1' } else { '0' }
-    docker compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$debugFlag" tools `
+    docker --log-level error compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$debugFlag" tools `
         sh /init/smoke-test.sh
     exit $LASTEXITCODE
 }

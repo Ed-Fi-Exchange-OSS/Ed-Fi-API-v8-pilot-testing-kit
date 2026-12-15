@@ -35,8 +35,8 @@ Starts the Ed-Fi API v8 pilot kit:
      MSSQL_DB_NAME, and that no .env value has a '$' that should be written '$$'. Then asks you to
      accept the SQL Server license terms. It asks on every SQL Server start; the answer is never saved.
   5. Stops, naming the .env variables to change, if HTTPS_PORT, HTTP_PORT, or the database port
-     (POSTGRES_PORT or MSSQL_PORT) is already in use on this host (PUBLIC_ORIGIN must carry the same
-     port as HTTPS_PORT).
+     (POSTGRES_PORT or MSSQL_PORT) is already in use on this host, or if two of them are the same
+     port on the same address (PUBLIC_ORIGIN must carry the same port as HTTPS_PORT).
   6. Generates a local, self-signed TLS certificate under ssl/, if one doesn't exist yet.
   7. Creates .runtime/ and the NGINX log directory, if needed.
   8. Runs `docker compose up -d --build --wait`. On SQL Server this builds the database image on this
@@ -163,8 +163,8 @@ if [ "$candidate_engine" = mssql ]; then
 fi
 
 # 5. The launch model: exactly what `up` will resolve. Every check through kit_check_ports reads it
-#    (kit_check_mssql_required, kit_check_db_volume, kit_check_public_origin and kit_check_ports
-#    take their values from it), so no model is read again before they run.
+#    (kit_check_mssql_required, kit_check_db_volume, kit_check_public_origin, kit_check_ports_distinct
+#    and kit_check_ports take their values from it), so no model is read again before they run.
 kit_compose_model ${launch_values[@]+"${launch_values[@]}"}
 if [ "$KIT_MODEL_ENGINE" != "$candidate_engine" ]; then
     kit_die "The database engine depends on accepting the SQL Server license: Compose resolves" \
@@ -185,6 +185,7 @@ else
     kit_check_db_volume
 fi
 kit_check_public_origin
+kit_check_ports_distinct
 kit_check_ports
 
 # 6. Write the options, then re-read the model with no per-call values and without any

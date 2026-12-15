@@ -32,6 +32,8 @@
       - DATABASE_ENGINE must not be set but empty in this session;
       - HTTPS_PORT and PUBLIC_ORIGIN, as Compose resolves them (.env plus session values), must
         agree: PUBLIC_ORIGIN carries HTTPS_PORT's port (none, or :443, for 443);
+      - HTTPS_PORT, HTTP_PORT and the database port (POSTGRES_PORT or MSSQL_PORT) must not be the
+        same port on the same address;
       - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
         MSSQL_SA_PASSWORD must be set, the password usable (plain ASCII) and within SQL Server's
         rules, and MSSQL_DB_NAME 1-123 letters, digits or underscores and not a name SQL Server
@@ -108,7 +110,7 @@ $project = $model.Project
 # deleted, with start's own checks on this model: on SQL Server, the SQL Server settings and the
 # license gate when no terminal can answer it (the same [Console]::IsInputRedirected test
 # Confirm-KitSqlServerLicense makes; with a terminal, start asks); on either engine, HTTPS_PORT
-# against PUBLIC_ORIGIN.
+# against PUBLIC_ORIGIN, and the kit's ports against each other.
 if ($Start) {
     Write-KitLog '-Start: checking what start.ps1 needs before deleting anything.'
     if ($model.Engine -ceq 'mssql') {
@@ -121,6 +123,7 @@ if ($Start) {
         }
     }
     Assert-KitPublicOrigin -Model $model
+    Assert-KitPortsDistinct -Model $model
 }
 
 if (-not $Force) {

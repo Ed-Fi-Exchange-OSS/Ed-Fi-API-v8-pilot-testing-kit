@@ -49,6 +49,8 @@ anything is deleted if one fails:
   - DATABASE_ENGINE must not be exported but empty in this shell;
   - HTTPS_PORT and PUBLIC_ORIGIN, as Compose resolves them (.env plus exported values), must
     agree: PUBLIC_ORIGIN carries HTTPS_PORT's port (none, or :443, for 443);
+  - HTTPS_PORT, HTTP_PORT and the database port (POSTGRES_PORT or MSSQL_PORT) must not be the same
+    port on the same address;
   - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
     MSSQL_SA_PASSWORD must be set, the password usable (plain ASCII) and within SQL Server's rules,
     and MSSQL_DB_NAME 1-123 letters, digits or underscores and not a name SQL Server reserves; no
@@ -104,7 +106,8 @@ project="$KIT_MODEL_PROJECT"
 # With --start, what start would refuse on configuration alone is refused here, before anything is
 # deleted, with start's own checks on this model: on SQL Server, the SQL Server settings and the
 # license gate when no terminal can answer it (the same [ -t 0 ] test kit_accept_sql_server_license
-# makes; with a terminal, start asks); on either engine, HTTPS_PORT against PUBLIC_ORIGIN.
+# makes; with a terminal, start asks); on either engine, HTTPS_PORT against PUBLIC_ORIGIN, and
+# the kit's ports against each other.
 if [ "$start_after" = true ]; then
     kit_log "--start: checking what ./start.sh needs before deleting anything."
     if [ "$KIT_MODEL_ENGINE" = mssql ]; then
@@ -117,6 +120,7 @@ if [ "$start_after" = true ]; then
         fi
     fi
     kit_check_public_origin
+    kit_check_ports_distinct
 fi
 
 if [ "$force" != true ]; then
@@ -146,7 +150,7 @@ EOF
     fi
 fi
 
-kit_compose -p "$project" down -v --remove-orphans
+kit_compose_quiet -p "$project" down -v --remove-orphans
 # `down -v` removes only volumes a selected service mounts, so the other engine's are removed here.
 kit_remove_engine_volumes "$project"
 

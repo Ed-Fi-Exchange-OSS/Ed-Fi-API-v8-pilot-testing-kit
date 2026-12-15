@@ -18,7 +18,11 @@
 #   kit_require_compose               Compose 2.20+ available, else kit_die
 #   kit_compose <args...>            runs `docker compose <args...>` from KIT_DIR (never --env-file:
 #                                     the included compose files read ./.env themselves)
-#   kit_compose_tee <file> <args...> same, streaming stdout+stderr live while also copying them to
+#   kit_compose_quiet <args...>      same, without Compose's warnings, which can name part of a
+#                                     password; progress, errors and the exit status are unchanged
+#   kit_compose_stop                 `docker compose stop`, printing neither those warnings nor
+#                                     Compose's message about an unreadable .env; kit_die on the latter
+#   kit_compose_tee <file> <args...> kit_compose, streaming stdout+stderr live while also copying them to
 #                                     <file>; returns Compose's own exit status
 #   kit_env_get <NAME> [default]     read a value from .env (or the default if unset/absent)
 #   kit_env_has <NAME>               true if NAME= appears in .env
@@ -74,6 +78,8 @@
 #                                     Refuses (kit_die) to generate new secrets if .env is missing
 #                                     but this kit's Docker volumes still exist.
 #   kit_check_public_origin          kit_die unless PUBLIC_ORIGIN's port matches HTTPS_PORT
+#   kit_check_ports_distinct         kit_die, naming both variables, if two of HTTPS_PORT, HTTP_PORT and
+#                                     the database port are the same port on overlapping addresses
 #   kit_check_ports                  kit_die if HTTPS_PORT, HTTP_PORT, or the database port
 #                                     (POSTGRES_PORT or MSSQL_PORT) already accepts connections
 #                                     (unless the kit's own nginx/db is running); names the .env
@@ -118,6 +124,28 @@ kit_die() {
 # read ./.env, so this kit never passes --env-file, and every invocation must run from ed-fi-api-v8/.
 kit_compose() {
     (cd "$KIT_DIR" && docker compose "$@")
+}
+
+# kit_compose_quiet <args...> -- kit_compose without Compose's warnings. For a '$' in .env before a name
+# that isn't set, Compose warns with that name, which can be part of a password (NFR-SEC-3). Docker's log
+# level silences only warnings. start's `up` doesn't use this: on SQL Server start has already refused such
+# a value, and on PostgreSQL the warning is the only sign that a value was shortened.
+kit_compose_quiet() {
+    (cd "$KIT_DIR" && docker --log-level error compose "$@")
+}
+
+# kit_compose_stop -- `docker compose stop` for stop.sh. If .env can't be parsed, Compose's error quotes
+# the line, password included, so when the configuration doesn't load, Compose's output is held back and a
+# failure goes through _kit_compose_config_failed. `stop` is still tried then: with COMPOSE_PROJECT_NAME
+# exported, Compose can find the containers by label without the configuration. Invoke-KitComposeStop in
+# lib.ps1 does the same.
+kit_compose_stop() {
+    local err
+    if kit_compose config -q >/dev/null 2>&1; then
+        kit_compose_quiet stop
+    else
+        err=$(kit_compose_quiet stop 2>&1) || _kit_compose_config_failed "$err"
+    fi
 }
 
 # kit_compose_tee <file> <args...> -- kit_compose, with stdout and stderr (where Compose writes its
@@ -991,6 +1019,32 @@ kit_check_public_origin() {
     [ "$port" = "443" ] || expected="$base:$port"
     kit_die "HTTPS_PORT is $port but PUBLIC_ORIGIN is $origin, which implies port $effective." \
         "Set PUBLIC_ORIGIN=$expected in $(_kit_env_file) (or change HTTPS_PORT to match)."
+}
+
+# _kit_ports_differ <var> <port> <other-var> <other-port> -- kit_die if the ports are equal. Port 0 never
+# collides: Docker picks a free port for each.
+_kit_ports_differ() {
+    if [ "$2" = "$4" ] && [ "$2" != 0 ]; then
+        kit_die "$1 and $3 are both $2, but each needs its own port. Change one of them in" \
+            "$(_kit_env_file) (or the environment). Nothing was started."
+    fi
+}
+
+# kit_check_ports_distinct -- two of the kit's own ports set to the same number: kit_check_ports can't see
+# that, because neither is in use yet, and Docker refuses the second one only during `up`. Call it after
+# kit_compose_model. NGINX publishes HTTPS_PORT and HTTP_PORT on one address, so those two always collide.
+# The database port is on 127.0.0.1, so it collides with them only when NGINX is there too or on 0.0.0.0;
+# Docker accepts the same port on 127.0.0.2, :: or ::1.
+kit_check_ports_distinct() {
+    local db_var=POSTGRES_PORT
+    [ "$KIT_MODEL_ENGINE" = mssql ] && db_var=MSSQL_PORT
+    _kit_ports_differ HTTPS_PORT "$KIT_MODEL_HTTPS_PORT" HTTP_PORT "$KIT_MODEL_HTTP_PORT"
+    case "$KIT_MODEL_NGINX_ADDRESS" in
+        127.0.0.1 | 0.0.0.0 | "")
+            _kit_ports_differ HTTPS_PORT "$KIT_MODEL_HTTPS_PORT" "$db_var" "$KIT_MODEL_DB_PORT"
+            _kit_ports_differ HTTP_PORT "$KIT_MODEL_HTTP_PORT" "$db_var" "$KIT_MODEL_DB_PORT"
+            ;;
+    esac
 }
 
 # _kit_port_in_use <host> <port> -- true if something already accepts TCP connections there. A

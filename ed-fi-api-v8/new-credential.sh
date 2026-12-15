@@ -194,5 +194,7 @@ fi
 # gives the Windows form under Git Bash; plain `pwd` elsewhere).
 KIT_HOST_DIR="$(pwd -W 2>/dev/null || pwd)"
 
-exec docker compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$KIT_HOST_DIR" \
+# --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+# of a password.
+exec docker --log-level error compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$KIT_HOST_DIR" \
     tools sh /init/new-credential.sh "${args[@]}"
