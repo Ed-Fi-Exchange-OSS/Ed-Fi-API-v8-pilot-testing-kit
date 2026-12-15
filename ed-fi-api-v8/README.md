@@ -50,7 +50,7 @@ defined the first time they're used; the full set of definitions is in the
 ## Prerequisites
 
 - **Docker and Compose.** Docker Desktop (Windows or macOS) or Docker Engine (Linux), with
-  Compose 2.20 or later (check with `docker compose version`). This kit was verified with Docker
+  Compose 2.22 or later (check with `docker compose version`). This kit was verified with Docker
   Engine 29.7.2 (via Docker Desktop on Windows) on an amd64 host. Docker Engine 28.3.2 with
   Compose 2.38.2 also worked in an independent walkthrough.
 - **Bash or PowerShell 7.** Every script comes as a `.sh` and a `.ps1`. The `.ps1` scripts need
@@ -195,7 +195,7 @@ environment.
 .\start.ps1
 ```
 
-This checks that Docker is running and Compose 2.20 or later is available, creates `.env` if it
+This checks that Docker is running and Compose 2.22 or later is available, creates `.env` if it
 doesn't exist (with generated secrets, as above), generates the TLS certificate if missing, creates
 `.runtime/` and the log directory, and runs `docker compose up -d --build --wait`. **The first run
 can take a few minutes**: pulling images, building the `tools` image, provisioning the database schema, and
@@ -279,7 +279,8 @@ on either engine. On success, `start` prints `Database engine: mssql`.
   [`sqlserver/README.md`](sqlserver/README.md).
 - **You accept the SQL Server license on every start.** The kit runs SQL Server Developer edition,
   which is free and licensed for development and test only. Every SQL Server start shows the
-  [license terms](https://go.microsoft.com/fwlink/?linkid=857698) and asks
+  [license terms](https://aka.ms/useterms) (on that page, open the entry
+  "SQL Server 2025 Developer, Express, Evaluation") and asks
   `Do you accept the SQL Server license terms? [y/N]`. Only `y` or `yes` continues; anything else,
   including Enter, stops with nothing started. Your answer isn't saved anywhere, so every start asks
   again. In scripts or CI, where there is no terminal to ask, pass `--accept-sql-server-eula` (Bash)
@@ -697,8 +698,9 @@ delete those directories yourself if you want logs and saved credentials gone to
 
 ## Stopping, resetting, and switching templates
 
-- **Stop, keep data:** `./stop.sh` / `.ps1` (`docker compose stop`). Persisted data -- the
-  database, the ApiSchema volume, and PGAdmin's data -- is kept. Start it again with `./start.sh`.
+- **Stop, keep data:** `./stop.sh` / `.ps1` (`docker compose stop`, plus any container left running
+  from before a `DATABASE_ENGINE` change). Persisted data -- the database, the ApiSchema volume, and
+  PGAdmin's data -- is kept. Start it again with `./start.sh`.
 - **Destructive reset:** `./reset.sh` / `.ps1` (`docker compose down -v --remove-orphans`) removes
   every persisted volume, including the database of either engine, and every file under `.runtime/`
   except `.gitkeep` -- the bootstrap credential and any credentials you provisioned stop working.

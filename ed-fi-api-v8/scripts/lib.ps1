@@ -18,13 +18,14 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Write-KitLog / Write-KitWarn         plain / "WARNING: " prefixed, to the console
     Stop-KitWithError                    "ERROR: " prefixed to stderr, then exit 1
     Assert-KitDockerRunning              docker on PATH and the daemon reachable, else fatal
-    Assert-KitComposeAvailable           Compose 2.20+ available, else fatal
+    Assert-KitComposeAvailable           Compose 2.22+ available, else fatal
     Invoke-KitCompose <args...>          runs `docker compose <args...>` from $KitDir, streaming
                                           output to the console, without Compose's warnings, which can
                                           name part of a password; sets $LASTEXITCODE
     Invoke-KitComposeStop                `docker compose stop`, printing neither those warnings nor
                                           Compose's message about an unreadable .env; fatal on the
-                                          latter; sets $LASTEXITCODE
+                                          latter; sets $LASTEXITCODE. Also stops the project's
+                                          containers that the current configuration doesn't include
     Get-KitComposeOutput <args...>       Invoke-KitCompose, but captures and returns stdout instead of
                                           streaming it (for `ps`/`exec` queries the caller needs to parse)
     Invoke-KitComposeTee <args...>       Invoke-KitCompose, but with Compose's warnings (streams
@@ -148,7 +149,8 @@ function Assert-KitDockerRunning {
     }
 }
 
-# compose.yml uses top-level `include`, which needs Compose 2.20 or later.
+# Compose 2.22 or later: compose.yml uses top-level `include` (2.20), and lib.sh can't read the output of
+# `docker compose config` before 2.22. This file could, but both shells support the same versions (FR-LIFE-3).
 function Assert-KitComposeAvailable {
     $version = & docker compose version --short 2>$null
     if ($LASTEXITCODE -ne 0) {
@@ -156,17 +158,17 @@ function Assert-KitComposeAvailable {
             'Update Docker Desktop, or install the compose plugin: ' +
             'https://docs.docker.com/compose/install/')
     }
-    # --short prints e.g. 2.29.7, v2.20.0, or 2.40.3-desktop.1.
+    # --short prints e.g. 2.29.7, v2.22.0, or 2.40.3-desktop.1.
     $version = "$version".Trim()
     if ($version -notmatch '^v?(\d+)\.(\d+)') {
         Write-KitWarn ("Could not read the Docker Compose version ('$version'); " +
-            'this kit needs 2.20 or later.')
+            'this kit needs 2.22 or later.')
         return
     }
     $major = [int]$Matches[1]
     $minor = [int]$Matches[2]
-    if ($major -lt 2 -or ($major -eq 2 -and $minor -lt 20)) {
-        Stop-KitWithError ("Docker Compose $version is too old; this kit needs 2.20 or later. " +
+    if ($major -lt 2 -or ($major -eq 2 -and $minor -lt 22)) {
+        Stop-KitWithError ("Docker Compose $version is too old; this kit needs 2.22 or later. " +
             'Update Docker Desktop, or install the compose plugin: ' +
             'https://docs.docker.com/compose/install/')
     }
@@ -201,12 +203,28 @@ function Invoke-KitCompose {
 # quotes the line, password included, so when the configuration doesn't load, Compose's output is held back
 # and a failure goes through Stop-KitComposeConfigError. `stop` is still tried then: with
 # COMPOSE_PROJECT_NAME set, Compose can find the containers by label without the configuration.
-# kit_compose_stop in lib.sh does the same. $LASTEXITCODE is Compose's.
+# `docker compose stop` stops only the services in the current configuration, so after DATABASE_ENGINE
+# changes from postgresql to mssql it leaves pgadmin running. Whatever is still running with the project's
+# label is stopped afterwards, except `docker compose run` containers, which Compose's own `stop` leaves
+# alone too. kit_compose_stop in lib.sh does the same. $LASTEXITCODE is Compose's if `stop` failed, else 0.
 function Invoke-KitComposeStop {
     $ErrorActionPreference = 'Continue' # native stderr is merged below; see Invoke-KitComposeTee
-    Get-KitComposeOutput config -q | Out-Null
+    $json = @(Get-KitComposeOutput config --format json) -join "`n"
     if ($LASTEXITCODE -eq 0) {
+        $project = ($json | ConvertFrom-Json -AsHashtable)['name']
+        $json = $null
         Invoke-KitCompose stop
+        if ($LASTEXITCODE -ne 0) { return }
+        $left = @(& docker ps --filter "label=com.docker.compose.project=$project" `
+                --filter 'label=com.docker.compose.oneoff=False' --format '{{.Names}}')
+        if ($LASTEXITCODE -ne 0) {
+            Stop-KitWithError "Could not list the running containers of Compose project '$project'."
+        }
+        foreach ($name in $left) {
+            & docker stop $name | Out-Null
+            if ($LASTEXITCODE -ne 0) { Stop-KitWithError "could not stop container $name" }
+            Write-KitLog "Stopped $name, which the current configuration doesn't include"
+        }
         return
     }
     $lines = @(Invoke-KitCompose stop 2>&1 | ForEach-Object { "$_" })
@@ -483,7 +501,10 @@ function New-KitBase64Key {
 # .env directly: Compose's dotenv syntax (export, quotes, NAME: value, multiline quoted values,
 # interpolation, and exported variables winning) is wider than any re-implementation here.
 
-$script:KitSqlServerLicenseUrl = 'https://go.microsoft.com/fwlink/?linkid=857698'
+# Microsoft's page lists the terms of many products, so the prompt also names the entry to open there. It
+# must match the SQL Server version and edition of MSSQL_BASE_IMAGE and MSSQL_PID. Same in lib.sh.
+$script:KitSqlServerLicenseUrl = 'https://aka.ms/useterms'
+$script:KitSqlServerLicenseEntry = 'SQL Server 2025 Developer, Express, Evaluation'
 
 # Invoke-KitWithEnvironment -Values H -ScriptBlock B -- runs B with each NAME=value in hashtable H set
 # in the process environment (a $null value removes NAME), restoring every previous value (or
@@ -854,6 +875,7 @@ function Confirm-KitSqlServerLicense {
     param([switch] $Accepted)
     Write-KitLog 'SQL Server is Microsoft software. This kit runs SQL Server Developer edition, licensed for'
     Write-KitLog "development and test only. License terms: $script:KitSqlServerLicenseUrl"
+    Write-KitLog "(open the entry `"$script:KitSqlServerLicenseEntry`")"
     if ($Accepted) {
         Write-KitLog 'License accepted with -AcceptSqlServerEula.'
         return

@@ -20,7 +20,8 @@ locally from Microsoft's own SQL Server image:
 
 The image runs SQL Server Developer edition (`MSSQL_PID: Developer`), which is free and licensed for
 development and test only. `start` asks you to accept the
-[license terms](https://go.microsoft.com/fwlink/?linkid=857698) on every SQL Server start.
+[license terms](https://aka.ms/useterms) on every SQL Server start. That page lists many products;
+open the entry "SQL Server 2025 Developer, Express, Evaluation".
 
 ## What the image adds
 
@@ -87,5 +88,7 @@ The pin is a SQL Server 2025 cumulative update (CU) tag plus its digest, for exa
 4. Rebuild with `docker compose build db`, then run `./reset.sh --force` and
    `./start.sh --database-engine mssql --accept-sql-server-eula` followed by `./smoke-test.sh`, on
    both templates, before publishing the new pin to participants.
+5. If the SQL Server version changes (2025 to a later one), also change the license entry that `start`
+   names, in `scripts/lib.sh`, `scripts/lib.ps1`, `.env.example`, the kit's `README.md`, and this file.
 
 [sql-updates]: https://learn.microsoft.com/troubleshoot/sql/releases/download-and-install-latest-updates

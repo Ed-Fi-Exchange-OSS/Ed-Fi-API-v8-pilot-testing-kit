@@ -15,13 +15,15 @@
 #                                     location -- independent of the caller's working directory
 #   kit_log / kit_warn / kit_die     stdout / stderr(WARNING) / stderr(ERROR)+exit 1
 #   kit_require_docker                docker on PATH and the daemon reachable, else kit_die
-#   kit_require_compose               Compose 2.20+ available, else kit_die
+#   kit_require_compose               Compose 2.22+ available, else kit_die
 #   kit_compose <args...>            runs `docker compose <args...>` from KIT_DIR (never --env-file:
 #                                     the included compose files read ./.env themselves)
 #   kit_compose_quiet <args...>      same, without Compose's warnings, which can name part of a
 #                                     password; progress, errors and the exit status are unchanged
 #   kit_compose_stop                 `docker compose stop`, printing neither those warnings nor
-#                                     Compose's message about an unreadable .env; kit_die on the latter
+#                                     Compose's message about an unreadable .env; kit_die on the latter.
+#                                     Also stops the project's containers that the current
+#                                     configuration doesn't include
 #   kit_compose_tee <file> <args...> kit_compose, streaming stdout+stderr live while also copying them to
 #                                     <file>; returns Compose's own exit status
 #   kit_env_get <NAME> [default]     read a value from .env (or the default if unset/absent)
@@ -137,12 +139,24 @@ kit_compose_quiet() {
 # kit_compose_stop -- `docker compose stop` for stop.sh. If .env can't be parsed, Compose's error quotes
 # the line, password included, so when the configuration doesn't load, Compose's output is held back and a
 # failure goes through _kit_compose_config_failed. `stop` is still tried then: with COMPOSE_PROJECT_NAME
-# exported, Compose can find the containers by label without the configuration. Invoke-KitComposeStop in
-# lib.ps1 does the same.
+# exported, Compose can find the containers by label without the configuration.
+# `docker compose stop` stops only the services in the current configuration, so after DATABASE_ENGINE
+# changes from postgresql to mssql it leaves pgadmin running. Whatever is still running with the project's
+# label is stopped afterwards, except `docker compose run` containers, which Compose's own `stop` leaves
+# alone too. Invoke-KitComposeStop in lib.ps1 does the same.
 kit_compose_stop() {
-    local err
-    if kit_compose config -q >/dev/null 2>&1; then
+    local err model project left name
+    if model=$(kit_compose config 2>/dev/null); then
+        project=$(_kit_model_field "$model" - 0 name)
+        model=""
         kit_compose_quiet stop
+        left=$(docker ps --filter "label=com.docker.compose.project=$project" \
+            --filter "label=com.docker.compose.oneoff=False" --format '{{.Names}}') ||
+            kit_die "Could not list the running containers of Compose project '$project'."
+        for name in $left; do
+            docker stop "$name" >/dev/null || kit_die "could not stop container $name"
+            kit_log "Stopped $name, which the current configuration doesn't include"
+        done
     else
         err=$(kit_compose_quiet stop 2>&1) || _kit_compose_config_failed "$err"
     fi
@@ -168,24 +182,25 @@ kit_require_docker() {
             "(or the Docker daemon) and try again."
 }
 
-# compose.yml uses top-level `include`, which needs Compose 2.20 or later.
+# Compose 2.22 or later: compose.yml uses top-level `include` (2.20), and before 2.22 `docker compose config`
+# doesn't indent list items, which _kit_model_field and _kit_model_port can't read.
 kit_require_compose() {
     local version major minor
     version=$(docker compose version --short 2>/dev/null) ||
         kit_die "Docker Compose v2 was not found (docker compose version failed). Update Docker" \
             "Desktop, or install the compose-plugin: https://docs.docker.com/compose/install/"
-    # --short prints e.g. 2.29.7, v2.20.0, or 2.40.3-desktop.1.
+    # --short prints e.g. 2.29.7, v2.22.0, or 2.40.3-desktop.1.
     version=${version#v}
     major=${version%%.*}
     minor=${version#*.}
     minor=${minor%%[!0-9]*}
     if ! [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]]; then
-        kit_warn "Could not read the Docker Compose version ('$version'); this kit needs 2.20" \
+        kit_warn "Could not read the Docker Compose version ('$version'); this kit needs 2.22" \
             "or later."
         return 0
     fi
-    if ((major < 2 || (major == 2 && minor < 20))); then
-        kit_die "Docker Compose $version is too old; this kit needs 2.20 or later. Update Docker" \
+    if ((major < 2 || (major == 2 && minor < 22))); then
+        kit_die "Docker Compose $version is too old; this kit needs 2.22 or later. Update Docker" \
             "Desktop, or install the compose-plugin: https://docs.docker.com/compose/install/"
     fi
 }
@@ -423,7 +438,10 @@ kit_generate_secret() {
 # .env directly: Compose's dotenv syntax (export, quotes, NAME: value, multiline quoted values,
 # interpolation, and exported variables winning) is wider than any re-implementation here.
 
-KIT_SQL_SERVER_LICENSE_URL='https://go.microsoft.com/fwlink/?linkid=857698'
+# Microsoft's page lists the terms of many products, so the prompt also names the entry to open there. It
+# must match the SQL Server version and edition of MSSQL_BASE_IMAGE and MSSQL_PID. Same in lib.ps1.
+KIT_SQL_SERVER_LICENSE_URL='https://aka.ms/useterms'
+KIT_SQL_SERVER_LICENSE_ENTRY='SQL Server 2025 Developer, Express, Evaluation'
 
 # _kit_model_field <yaml> <service|-> <indent> <key> [raw] -- the value of <key> at exactly <indent>
 # spaces inside <service>'s block of `docker compose config` YAML ("-" for the top level), with one
@@ -635,12 +653,14 @@ kit_compose_model() {
     [ -f "$(_kit_env_file)" ] || env_args=(--env-file .env.example)
     errfile=$(mktemp "${TMPDIR:-/tmp}/kit-model.XXXXXX")
     rc=0
+    # The case patterns below need their opening parentheses: inside $( ), Bash 3.2 (the version macOS
+    # ships) takes a pattern's lone ')' as the end of the substitution, and this whole file fails to parse.
     model=$(
         cd "$KIT_DIR" || exit 1
         for _kcm_arg in "$@"; do
             case "$_kcm_arg" in
-                -*) unset "${_kcm_arg#-}" ;;
-                *)
+                (-*) unset "${_kcm_arg#-}" ;;
+                (*)
                     # shellcheck disable=SC2163  # exports the NAME=value argument, by design
                     export "$_kcm_arg"
                     ;;
@@ -816,6 +836,7 @@ kit_accept_sql_server_license() {
     local answer
     kit_log "SQL Server is Microsoft software. This kit runs SQL Server Developer edition, licensed for"
     kit_log "development and test only. License terms: $KIT_SQL_SERVER_LICENSE_URL"
+    kit_log "(open the entry \"$KIT_SQL_SERVER_LICENSE_ENTRY\")"
     if [ "$1" = true ]; then
         kit_log "License accepted with --accept-sql-server-eula."
         return 0

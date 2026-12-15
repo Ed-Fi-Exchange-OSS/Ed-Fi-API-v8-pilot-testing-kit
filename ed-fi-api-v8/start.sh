@@ -24,7 +24,7 @@ Usage: ./start.sh [--database-engine postgresql|mssql] [--template minimal|popul
                   [--accept-sql-server-eula] [--help]
 
 Starts the Ed-Fi API v8 pilot kit:
-  1. Checks that Docker is running and Compose 2.20 or later is available.
+  1. Checks that Docker is running and Compose 2.22 or later is available.
   2. Creates .env from .env.example with freshly generated local secrets, if .env doesn't exist yet
      (an existing .env is never modified except by the options below; missing variables are only
      reported).
