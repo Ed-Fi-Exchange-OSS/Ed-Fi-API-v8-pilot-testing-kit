@@ -334,7 +334,7 @@ _KIT_DIGIT='0123456789'
 # as a percent-escape, so either one would silently change the secret the server compares against.
 _KIT_SPECIAL_FULL='!@#^*()-_[]{}:;,.?'
 # Same set without ';'. POSTGRES_PASSWORD is embedded, unescaped, into semicolon-delimited
-# ADO.NET/Npgsql-style connection strings elsewhere in the kit (compose.core.yml
+# ADO.NET/Npgsql-style connection strings elsewhere in the kit (compose.db-postgresql.env
 # DatabaseSettings__DatabaseConnection and DATABASE_CONNECTION_STRING_ADMIN, and the connection
 # string init/datastore.sh registers with CS); a literal ';' in the password would truncate or
 # corrupt those. PGADMIN_DEFAULT_PASSWORD and
@@ -878,7 +878,7 @@ _kit_existing_volumes() {
 }
 
 # kit_check_db_volume -- PostgreSQL 18 images keep the cluster in /var/lib/postgresql/<major>/docker
-# and compose.core.yml mounts db-data at /var/lib/postgresql; pre-18 images keep it in
+# and compose.db-postgresql.yml mounts db-data at /var/lib/postgresql; pre-18 images keep it in
 # /var/lib/postgresql/data. Changing the image does not migrate anything: an 18 container on a
 # volume holding a pre-18 cluster (PG_VERSION at the volume root) would silently initialize a second,
 # empty cluster, and a pre-18 image on the new mount would not persist its data in db-data. So stop
