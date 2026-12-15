@@ -239,8 +239,13 @@ up_log=$(mktemp "${TMPDIR:-/tmp}/kit-up.XXXXXX")
 trap 'rm -f "$up_log"' EXIT
 
 # 7. `up`, pinned to the checked project, with exactly the launch model's per-call values.
+# BUILDX_NO_DEFAULT_ATTESTATIONS: by default every build, even a fully cached one, attaches a new attestation
+# to the image, which changes its id. Some Compose versions (2.22 and 5.1.3, for example) then recreate the
+# containers of every locally built image on each rerun, including the running SQL Server database
+# (FR-LIFE-4).
 if ! (
     [ ${#launch_values[@]} -eq 0 ] || export "${launch_values[@]}"
+    export BUILDX_NO_DEFAULT_ATTESTATIONS=1
     kit_compose_tee "$up_log" -p "$launch_project" up -d --build --wait
 ); then
     kit_show_up_failure "$up_log"

@@ -202,7 +202,12 @@ if ($launch.Template -ceq 'populated') {
 #    value is neither shareable nor reused, and the next start asks again).
 if ($accepted) { $env:MSSQL_ACCEPT_EULA = 'Y' }
 $upProject = $launch.Project
-$upOutput = @(Invoke-KitWithEnvironment -Values $launchValues -ScriptBlock {
+# BUILDX_NO_DEFAULT_ATTESTATIONS: by default every build, even a fully cached one, attaches a new attestation
+# to the image, which changes its id. Some Compose versions (2.22 and 5.1.3, for example) then recreate the
+# containers of every locally built image on each rerun, including the running SQL Server database
+# (FR-LIFE-4).
+$upValues = $launchValues + @{ BUILDX_NO_DEFAULT_ATTESTATIONS = '1' }
+$upOutput = @(Invoke-KitWithEnvironment -Values $upValues -ScriptBlock {
         Invoke-KitComposeTee -p $upProject up -d --build --wait
     })
 if ($LASTEXITCODE -ne 0) {
