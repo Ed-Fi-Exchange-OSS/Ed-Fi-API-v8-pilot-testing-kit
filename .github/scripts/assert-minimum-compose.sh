@@ -12,6 +12,10 @@
 # Compose and with the runner's, and fails unless both read the same values. It also fails if the library
 # accepts an older Compose than the one tested here, so the two can't drift apart. Starts no stack.
 #
+# Compose's messages have changed too: for an unknown DATABASE_ENGINE, the oldest versions name another
+# missing file than later ones. So it also checks, with both, that the Bash and the PowerShell library
+# recognize that message and name the setting.
+#
 # Usage: assert-minimum-compose.sh <kit-dir>    in a checkout without a .env, so .env.example is read.
 
 set -euo pipefail
@@ -64,6 +68,28 @@ for engine in postgresql mssql; do
         echo "FAIL: the library reads different $engine values with Compose $minimum."
         failed=1
     fi
+done
+
+# unknown_engine bash|pwsh -- what that shell's library prints when DATABASE_ENGINE is mistyped.
+unknown_engine() {
+    # shellcheck disable=SC2016  # the inner shells expand these
+    case "$1" in
+        bash) bash -c '. "$1"; kit_compose_model DATABASE_ENGINE=mysql' - "$lib" ;;
+        pwsh) KIT_LIB="${lib%.sh}.ps1" pwsh -NoProfile -Command \
+            '. (Resolve-Path $env:KIT_LIB); Get-KitComposeModel -Values @{ DATABASE_ENGINE = "mysql" }' ;;
+    esac 2>&1 || true
+}
+
+for shell in bash pwsh; do
+    echo "Mistyped DATABASE_ENGINE, $shell"
+    for config in "$scratch/config" "${DOCKER_CONFIG:-$HOME/.docker}"; do
+        output=$(DOCKER_CONFIG="$config" unknown_engine "$shell")
+        if ! grep -q 'DATABASE_ENGINE must be postgresql or mssql' <<<"$output"; then
+            echo "FAIL: with Compose $(DOCKER_CONFIG="$config" docker compose version --short), it says:"
+            printf '%s\n' "$output"
+            failed=1
+        fi
+    done
 done
 
 # accepts <version> -- succeeds if the library accepts <version>, which a stub reports. The stub's variable

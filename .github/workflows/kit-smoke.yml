@@ -65,6 +65,9 @@ jobs:
       - name: Read the configuration with the minimum Docker Compose
         run: bash .github/scripts/assert-minimum-compose.sh ed-fi-api-v8
 
+      - name: Check start and reset in the cases that need no stack
+        run: bash .github/scripts/assert-no-stack-cases.sh ed-fi-api-v8
+
   psscriptanalyzer:
     name: PSScriptAnalyzer
     # Pinned to @main rather than a SHA, same as the repository scanner in on-pullrequest.yml.
