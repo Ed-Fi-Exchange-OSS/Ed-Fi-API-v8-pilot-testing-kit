@@ -54,9 +54,9 @@
 #                                     kit_die on an exported empty DATABASE_ENGINE, or an option whose
 #                                     variable is exported with a different value
 #   kit_check_project_resolved [NAME=value...]
-#                                     kit_die if the project name is empty or uses a variable that is empty
-#                                     or not set, so it may be another kit's; the values are those given to
-#                                     kit_compose_model
+#                                     kit_die if the project name is empty or uses a variable that is empty,
+#                                     not set or set below it in .env, so it may be another kit's; the
+#                                     values are those given to kit_compose_model
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
 #   kit_check_mssql_required         kit_die if Docker doesn't run on an amd64 host, or if the model's
@@ -655,27 +655,46 @@ _kit_compose_config() (
     docker compose ${env_args[@]+"${env_args[@]}"} config
 )
 
+# _kit_read_project_file <file> [NAME=value | -NAME ...] -- `docker compose config`, warnings included, of a
+# Compose file given as text, from KIT_DIR and with those values. The text comes from outside the subshell,
+# where a value could replace a variable of this function.
+_kit_read_project_file() {
+    printf '%s\n' "$1" | (
+        shift
+        cd "$KIT_DIR" || exit 1
+        _kit_export_values "$@"
+        docker compose -f - config 2>&1
+    )
+}
+
 # _kit_project_incomplete <project> [NAME=value | -NAME ...] -- succeeds if the project name that Compose
-# resolved with these per-call values isn't the full name: a variable it uses is empty or not set, or the name
-# in .env wasn't used. If that can't be told, it succeeds too: reset must not delete on a guess. Compose
-# doesn't warn about an empty variable, so this asks it, with a Compose file that has only the project name
-# and, for each variable, whether it has a value ("NAME=set" or "NAME="). Then it reads that again with 0,
-# which is valid in a name, for each variable without one, and compares the project.
+# resolved with these per-call values isn't the full name: a variable it uses is empty, not set or set below
+# it in .env, or the name in .env wasn't used. If that can't be told, it succeeds too: reset must not delete
+# on a guess.
+# Compose reads .env from top to bottom, so the name gets the value that a variable has on the name's line,
+# and Compose warns about only some of the empty ones. So this reads a Compose file that has only the project
+# name and the value each variable ends up with. Then it reads that again with those values exported, which
+# gives them to every line of .env, and with 0, which is valid in a name, for a variable that ends up with
+# none. If the name was complete, the project stays the same.
 #   - The variables are all those after a '$' in .env. This is the one place that looks for something in .env
-#     itself, and it takes only names: Compose decides which have a value and what the project becomes.
-#   - Those that Compose warns about count as well: one defined only below the name has a value, but the name
-#     doesn't get it.
-#   - If a variable still has no value in the second read, the environment couldn't give it one (on Windows,
-#     where letter case doesn't count there but does to Compose), so that can't be told either.
+#     itself, and it takes only names: Compose decides their values and what the project becomes.
+#   - A variable that this shell exports with a value is skipped: every line gets that value already, and 0
+#     in PATH, for example, would break docker.
+#   - A value that can't be part of a project name can only matter by being there, so 0 stands in for it.
+#   - A variable that Compose warns about gets 0 too. COMPOSE_PROJECT_NAME needs that: Compose gives it a
+#     value of its own.
+#   - Each is exported alone, because one that uses another has a value that can itself be incomplete, and
+#     then all together, because two can matter only together, as in ${A:+$B}.
 #   - An empty COMPOSE_PROJECT_NAME is removed: Compose ignores it, so it can only hide the one in .env.
 #     COMPOSE_DISABLE_ENV_FILE and COMPOSE_ENV_FILES are removed because they keep Compose from reading .env.
-# The names can be part of a password (NFR-SEC-3), so they are never printed or passed as an argument.
+# The names and values can be part of a password (NFR-SEC-3), so they are never printed or passed as a
+# program's argument.
 _kit_project_incomplete() {
-    local project="$1" names name file out empty pass
-    local -a values
+    local project="$1" names name file out known warned pair line
+    local -a base pairs=()
     shift
-    values=("$@" -COMPOSE_DISABLE_ENV_FILE -COMPOSE_ENV_FILES)
-    [ -n "${COMPOSE_PROJECT_NAME:-}" ] || values+=(-COMPOSE_PROJECT_NAME)
+    base=("$@" -COMPOSE_DISABLE_ENV_FILE -COMPOSE_ENV_FILES)
+    [ -n "${COMPOSE_PROJECT_NAME:-}" ] || base+=(-COMPOSE_PROJECT_NAME)
     # grep fails when .env has none, which is the usual case.
     names=$(LC_ALL=C grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "$(_kit_env_file)" |
         tr -d '{$' | LC_ALL=C sort -u) || true
@@ -687,21 +706,39 @@ services:
       - \"KIT_PROJECT_NAME=\${KIT_PROJECT_NAME-set}\""
     for name in $names; do
         file="$file
-      - \"$name=\${$name:+set}\""
+      - \"$name=\${$name-}\""
     done
-    for pass in 1 2; do
-        out=$(
-            cd "$KIT_DIR" || exit 1
-            _kit_export_values "${values[@]}"
-            printf '%s\n' "$file" | docker compose -f - config 2>&1
-        ) || return 0
-        empty=$(printf '%s\n' "$out" | sed -nE \
-            -e 's/^ *- ([A-Za-z_][A-Za-z0-9_]*)=$/\1/p' \
-            -e 's/^.*"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\..*$/\1/p' | LC_ALL=C sort -u)
-        [ -n "$empty" ] || break
-        [ "$pass" -eq 1 ] || return 0
-        for name in $empty; do values+=("$name=0"); done
+    out=$(_kit_read_project_file "$file" "${base[@]}") || return 0
+    [ "$(_kit_model_field "$out" - 0 name)" = "$project" ] || return 0
+
+    case "$out" in
+        *$'\n      - KIT_PROJECT_NAME=\n'*) pairs+=("KIT_PROJECT_NAME=0") ;;
+    esac
+    # The exact indentation: a line inside a multiline value has more.
+    known=$(printf '%s\n' "$out" | LC_ALL=C sed -nE 's/^      - ([A-Za-z_][A-Za-z0-9_]*=[a-z0-9_-]+)$/\1/p')
+    warned=$(printf '%s\n' "$out" |
+        sed -nE 's/^.*"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\..*$/\1/p')
+    for name in $names; do
+        # Bash has variables that it doesn't export, such as HOSTNAME, and Compose never sees those.
+        if [ -n "${!name:-}" ] && [[ "$(declare -p "$name" 2>/dev/null)" =~ ^declare\ -[A-Za-z]*x ]]; then
+            continue
+        fi
+        pair="$name=0"
+        for line in $known; do
+            [ "${line%%=*}" != "$name" ] || pair="$line"
+        done
+        for line in $warned; do
+            [ "$line" != "$name" ] || pair="$name=0"
+        done
+        pairs+=("$pair")
     done
+    [ "${#pairs[@]}" -gt 0 ] || return 1
+    for pair in "${pairs[@]}"; do
+        out=$(_kit_read_project_file "$file" "${base[@]}" "$pair") || return 0
+        [ "$(_kit_model_field "$out" - 0 name)" = "$project" ] || return 0
+    done
+    [ "${#pairs[@]}" -gt 1 ] || return 1
+    out=$(_kit_read_project_file "$file" "${base[@]}" "${pairs[@]}") || return 0
     [ "$(_kit_model_field "$out" - 0 name)" != "$project" ]
 }
 
@@ -827,17 +864,18 @@ kit_check_exported_options() {
 }
 
 # kit_check_project_resolved [NAME=value | -NAME ...] -- after kit_compose_model, with the same values: with
-# KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX empty or not set, Compose resolves edfi-pilot, which can be
-# another copy of the kit on this host. reset always calls this, before it deletes anything. start calls it on
-# SQL Server only: a PostgreSQL .env like that has always started, and must keep working. It isn't part of the
-# model because it needs reads of its own. Assert-KitProjectResolved in lib.ps1 does the same.
+# KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX empty, not set or set below that line, Compose resolves
+# edfi-pilot, which can be another copy of the kit on this host. reset always calls this, before it deletes
+# anything. start calls it on SQL Server only: a PostgreSQL .env like that has always started, and must keep
+# working. It isn't part of the model because it needs reads of its own. Assert-KitProjectResolved in lib.ps1
+# does the same.
 # shellcheck disable=SC2120  # the per-call values are optional; reset passes none
 kit_check_project_resolved() {
     ! _kit_project_incomplete "$KIT_MODEL_PROJECT" "$@" ||
         kit_die "Compose resolved project '$KIT_MODEL_PROJECT', which may belong to another copy of the" \
-            "kit: KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) is empty, uses a variable that isn't set or is" \
-            "empty, or isn't read from .env. Write the full name in .env, unset what this shell exports for" \
-            "it, and run again. Nothing was changed."
+            "kit: KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) is empty, uses a variable that isn't set, is" \
+            "empty or is set below it in .env, or isn't read from .env. Write the full name in .env, unset" \
+            "what this shell exports for it, and run again. Nothing was changed."
 }
 
 # _kit_volume_list_failed <project> [volume] -- kit_die: `docker volume ls` failed for <project>. An

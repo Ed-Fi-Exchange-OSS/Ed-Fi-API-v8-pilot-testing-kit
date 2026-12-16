@@ -16,13 +16,15 @@
 # missing file than later ones. So it also checks, with both, that the Bash and the PowerShell library
 # recognize that message and name the setting.
 #
-# Both libraries also have Compose say which variables in the project name are empty, with syntax that the
-# kit's Compose files don't use. So it checks, with both versions, that they refuse an empty one and accept
-# one with a value.
+# Both libraries also have Compose say which value each variable in .env ends up with, to tell whether the
+# project name is complete, with syntax that the kit's Compose files don't use. So it checks, with both
+# versions, that they refuse a name with an empty variable or one set below it, and accept one with a value.
 #
 # Usage: assert-minimum-compose.sh <kit-dir>    in a checkout without a .env, so .env.example is read.
 
 set -euo pipefail
+
+unset PILOT_SUFFIX
 
 # The minimum in kit_require_compose (scripts/lib.sh) and Assert-KitComposeAvailable (scripts/lib.ps1).
 minimum=2.22.0
@@ -96,12 +98,10 @@ for shell in bash pwsh; do
     done
 done
 
-# project_name bash|pwsh -- what that shell's library says about a project name that ends in $PILOT_SUFFIX, in
-# a copy of the kit.
 cp -R "$kit_dir" "$scratch/kit"
-# shellcheck disable=SC2016  # Compose expands this
-sed 's/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=kit-name$PILOT_SUFFIX/' "$kit_dir/.env.example" \
-    >"$scratch/kit/.env"
+# write_env <lines> -- the .env of a copy of the kit, with these lines (\n between them) for its project name.
+write_env() { sed "s/^KIT_PROJECT_NAME=.*/$1/" "$kit_dir/.env.example" >"$scratch/kit/.env"; }
+# project_name bash|pwsh -- what that shell's library says about the project name in that copy.
 project_name() {
     # shellcheck disable=SC2016  # the inner shells expand these
     case "$1" in
@@ -114,14 +114,24 @@ project_name() {
 }
 
 for shell in bash pwsh; do
-    echo "A project name with an empty variable, $shell"
+    echo "A project name with a variable, $shell"
     for config in "$scratch/config" "${DOCKER_CONFIG:-$HOME/.docker}"; do
-        empty=$(PILOT_SUFFIX="" DOCKER_CONFIG="$config" project_name "$shell")
-        full=$(PILOT_SUFFIX=-second DOCKER_CONFIG="$config" project_name "$shell")
+        # shellcheck disable=SC2016  # Compose expands these
+        {
+            write_env 'KIT_PROJECT_NAME=kit-name$PILOT_SUFFIX'
+            empty=$(PILOT_SUFFIX="" DOCKER_CONFIG="$config" project_name "$shell")
+            full=$(PILOT_SUFFIX=-second DOCKER_CONFIG="$config" project_name "$shell")
+            write_env 'KIT_PROJECT_NAME=kit-name${PILOT_SUFFIX:-}\nPILOT_SUFFIX=-second'
+            below=$(DOCKER_CONFIG="$config" project_name "$shell")
+            write_env 'PILOT_SUFFIX=-second\nKIT_PROJECT_NAME=kit-name${PILOT_SUFFIX:-}'
+            above=$(DOCKER_CONFIG="$config" project_name "$shell")
+        }
         if ! grep -q 'which may belong to another copy of the kit' <<<"$empty" ||
-            ! grep -qx 'project: kit-name-second' <<<"$full"; then
+            ! grep -qx 'project: kit-name-second' <<<"$full" ||
+            ! grep -q 'which may belong to another copy of the kit' <<<"$below" ||
+            ! grep -qx 'project: kit-name-second' <<<"$above"; then
             echo "FAIL: with Compose $(DOCKER_CONFIG="$config" docker compose version --short), it says:"
-            printf '%s\n' "$empty" "$full"
+            printf '%s\n' "$empty" "$full" "$below" "$above"
             failed=1
         fi
     done

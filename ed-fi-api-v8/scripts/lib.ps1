@@ -57,8 +57,8 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           whose variable is exported with a different value
     Assert-KitProjectResolved -Model M [-Values H]
                                           fatal if the project name is empty or uses a variable that is
-                                          empty or not set, so it may be another kit's; H is the one given
-                                          to Get-KitComposeModel
+                                          empty, not set or set below it in .env, so it may be another
+                                          kit's; H is the one given to Get-KitComposeModel
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
     Assert-KitSqlServerRequired -Model M fatal if Docker doesn't run on an amd64 host, or if M's
@@ -630,50 +630,80 @@ function Stop-KitComposeConfigError {
         "and don't share its output.")
 }
 
+# Read-KitProjectFile -Lines L -Values H -- what Compose resolves from a Compose file given as lines L, from
+# $KitDir and with the per-call values in H: Project, List (the command list of its service) and Warned (the
+# variables that Compose says aren't set). Throws if Compose can't read it.
+function Read-KitProjectFile {
+    param([Parameter(Mandatory)][string[]] $Lines, [Parameter(Mandatory)][hashtable] $Values)
+    $ErrorActionPreference = 'Continue'
+    $output = Invoke-KitWithEnvironment -Values $Values -ScriptBlock {
+        Push-Location $script:KitDir
+        try { $Lines | & docker compose -f - config --format json 2>&1 }
+        finally { Pop-Location }
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'docker compose config failed.' }
+    $json = @($output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) -join "`n"
+    $map = $json | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    $warned = @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+            ForEach-Object { "$_" -split '\r?\n' } |
+            ForEach-Object {
+                if ($_ -cmatch '"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\.') { $Matches[1] }
+            })
+    return [pscustomobject]@{
+        Project = "$($map['name'])"
+        List    = @($map['services']['names']['command'])
+        Warned  = $warned
+    }
+}
+
 # Test-KitProjectIncomplete -Project P [-Values H] -- true if the project name P that Compose resolved with
-# the per-call values H isn't the full name: a variable it uses is empty or not set, or .env's name wasn't
-# used. If that can't be told, it is true too: reset must not delete on a guess. _kit_project_incomplete in
-# lib.sh does the same and explains how. The names can be part of a password (NFR-SEC-3), so they are never
-# printed or passed as an argument.
+# the per-call values H isn't the full name: a variable it uses is empty, not set or set below it in .env, or
+# .env's name wasn't used. If that can't be told, it is true too: reset must not delete on a guess.
+# _kit_project_incomplete in lib.sh does the same and explains how. The names and values can be part of a
+# password (NFR-SEC-3), so they are never printed or passed as a program's argument.
 function Test-KitProjectIncomplete {
     param([Parameter(Mandatory)][string] $Project, [hashtable] $Values = @{})
-    $ErrorActionPreference = 'Continue'
-    $probe = [hashtable]::new([StringComparer]::Ordinal) # case-sensitive; see Invoke-KitWithEnvironment
-    foreach ($name in $Values.Keys) { $probe[$name] = $Values[$name] }
-    $probe['COMPOSE_DISABLE_ENV_FILE'] = $null
-    $probe['COMPOSE_ENV_FILES'] = $null
-    if (-not $env:COMPOSE_PROJECT_NAME) { $probe['COMPOSE_PROJECT_NAME'] = $null }
+    $base = [hashtable]::new([StringComparer]::Ordinal) # case-sensitive; see Invoke-KitWithEnvironment
+    foreach ($name in $Values.Keys) { $base[$name] = $Values[$name] }
+    $base['COMPOSE_DISABLE_ENV_FILE'] = $null
+    $base['COMPOSE_ENV_FILES'] = $null
+    if (-not $env:COMPOSE_PROJECT_NAME) { $base['COMPOSE_PROJECT_NAME'] = $null }
+    $text = [System.IO.File]::ReadAllText((Get-KitEnvFile))
+    $names = @([regex]::Matches($text, '\$\{?([A-Za-z_][A-Za-z0-9_]*)') |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
     $file = @("name: `${KIT_PROJECT_NAME:-$Project}", 'services:', '  names:', '    image: none',
         '    command:', '      - "KIT_PROJECT_NAME=${KIT_PROJECT_NAME-set}"')
-    $text = [System.IO.File]::ReadAllText((Get-KitEnvFile))
-    foreach ($found in [regex]::Matches($text, '\$\{?([A-Za-z_][A-Za-z0-9_]*)')) {
-        $name = $found.Groups[1].Value
-        $file += "      - `"$name=`${${name}:+set}`""
-    }
+    foreach ($name in $names) { $file += "      - `"$name=`${$name-}`"" }
     try {
-        foreach ($pass in 1, 2) {
-            $output = Invoke-KitWithEnvironment -Values $probe -ScriptBlock {
-                Push-Location $script:KitDir
-                try { $file | & docker compose -f - config --format json 2>&1 }
-                finally { Pop-Location }
+        $first = Read-KitProjectFile -Lines $file -Values $base
+        if ($first.Project -cne $Project) { return $true }
+
+        $pairs = [hashtable]::new([StringComparer]::Ordinal)
+        if ($first.List[0] -ceq 'KIT_PROJECT_NAME=') { $pairs['KIT_PROJECT_NAME'] = '0' }
+        $session = [hashtable]::new([Environment]::GetEnvironmentVariables(), [StringComparer]::Ordinal)
+        for ($i = 0; $i -lt $names.Count; $i++) {
+            $name = $names[$i]
+            if ($session[$name]) { continue }
+            # Windows can't hold two variables that differ only in letter case, and to Compose .env's is
+            # another variable than the session's, so this one can't be told.
+            if ($IsWindows -and -not $session.ContainsKey($name) -and @($session.Keys) -contains $name) {
+                return $true
             }
-            if ($LASTEXITCODE -ne 0) { return $true }
-            $errors = @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
-                    ForEach-Object { "$_" -split '\r?\n' })
-            $json = @($output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
-            $map = $json -join "`n" | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-            $empty = @($map['services']['names']['command'] | Where-Object { $_.EndsWith('=') } |
-                    ForEach-Object { $_.TrimEnd('=') })
-            $empty += @($errors | ForEach-Object {
-                    if ($_ -cmatch '"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\.') { $Matches[1] }
-                })
-            if ($empty.Count -eq 0) { break }
-            if ($pass -eq 2) { return $true }
-            foreach ($name in $empty) { $probe[$name] = '0' }
+            $value = $first.List[$i + 1].Substring($name.Length + 1)
+            if ($value -cnotmatch '^[a-z0-9_-]+\z' -or $first.Warned -ccontains $name) { $value = '0' }
+            $pairs[$name] = $value
         }
-        return "$($map['name'])" -cne $Project
+
+        $sets = @(foreach ($name in $pairs.Keys) { @{ $name = $pairs[$name] } })
+        if ($pairs.Count -gt 1) { $sets += $pairs }
+        foreach ($set in $sets) {
+            $all = [hashtable]::new($base, [StringComparer]::Ordinal)
+            foreach ($name in $set.Keys) { $all[$name] = $set[$name] }
+            if ((Read-KitProjectFile -Lines $file -Values $all).Project -cne $Project) { return $true }
+        }
+        return $false
     }
-    catch { return $true } # for example, a password with '$path' on Windows, where 0 replaces PATH
+    catch { return $true }
 }
 
 # Get-KitComposeModel [-Values H] -- reads Compose's resolved model, from $KitDir, in this process's
@@ -811,18 +841,18 @@ function Assert-KitSessionOption {
     }
 }
 
-# Assert-KitProjectResolved -Model M [-Values H] -- with KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX empty
-# or not set, Compose resolves edfi-pilot, which can be another copy of the kit on this host. H is the one M
-# was read with. reset always calls this, before it deletes anything. start calls it on SQL Server only: a
-# PostgreSQL .env like that has always started, and must keep working. It isn't part of the model because it
-# needs reads of its own. kit_check_project_resolved in lib.sh does the same.
+# Assert-KitProjectResolved -Model M [-Values H] -- with KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX empty,
+# not set or set below that line, Compose resolves edfi-pilot, which can be another copy of the kit on this
+# host. H is the one M was read with. reset always calls this, before it deletes anything. start calls it on
+# SQL Server only: a PostgreSQL .env like that has always started, and must keep working. It isn't part of the
+# model because it needs reads of its own. kit_check_project_resolved in lib.sh does the same.
 function Assert-KitProjectResolved {
     param([Parameter(Mandatory)] $Model, [hashtable] $Values = @{})
     if (-not (Test-KitProjectIncomplete -Project $Model.Project -Values $Values)) { return }
     Stop-KitWithError ("Compose resolved project '$($Model.Project)', which may belong to another copy of " +
-        "the kit: KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) is empty, uses a variable that isn't set or " +
-        "is empty, or isn't read from .env. Write the full name in .env, unset what this shell exports for " +
-        'it, and run again. Nothing was changed.')
+        "the kit: KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) is empty, uses a variable that isn't set, is " +
+        "empty or is set below it in .env, or isn't read from .env. Write the full name in .env, unset what " +
+        'this shell exports for it, and run again. Nothing was changed.')
 }
 
 # Stop-KitVolumeListError -Project P [-Volume V] -- fatal: `docker volume ls` failed for P. An empty

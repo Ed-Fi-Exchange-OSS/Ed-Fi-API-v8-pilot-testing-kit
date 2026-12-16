@@ -227,9 +227,11 @@ confirmation; without either, it changes nothing and exits non-zero:
 ```
 
 Reset also changes nothing, even with `--force`, if `KIT_PROJECT_NAME` is empty, or if it (or
-`COMPOSE_PROJECT_NAME`) uses a variable that is empty or not set. With `KIT_PROJECT_NAME=edfi-pilot$SUFFIX`,
-or `edfi-pilot${SUFFIX:-}`, and no value in `SUFFIX`, Compose resolves `edfi-pilot`, which can be another copy
-of the kit on the same host. Write the full name in `.env`, or give the variable a value, and run reset again.
+`COMPOSE_PROJECT_NAME`) uses a variable that is empty, not set, or set below it in `.env`. With
+`KIT_PROJECT_NAME=edfi-pilot$SUFFIX`, or `edfi-pilot${SUFFIX:-}`, and no value in `SUFFIX`, Compose resolves
+`edfi-pilot`, which can be another copy of the kit on the same host. Compose reads `.env` from top to bottom,
+so a `SUFFIX` set on a later line has no value yet. Write the full name in `.env`, or set the variable once,
+above the name, and run reset again.
 
 If the full name is already in `.env`, something in your shell replaces it: an empty `KIT_PROJECT_NAME` or
 `COMPOSE_PROJECT_NAME`, or `COMPOSE_DISABLE_ENV_FILE` or `COMPOSE_ENV_FILES`, which keep Compose from reading

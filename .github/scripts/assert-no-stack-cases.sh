@@ -10,9 +10,9 @@
 #   - reset works without a .env, as that guide has participants do, and deletes both engines' volumes, but
 #     never those of another copy of the kit on the same host, which it can't always tell apart by name, or
 #     of another Compose file run from the kit folder;
-#   - reset deletes nothing when the project name in .env uses a variable that is empty or not set, or when an
-#     empty exported variable hides that name, because what is left can be another copy's name. start refuses
-#     too, on SQL Server only;
+#   - reset deletes nothing when the project name in .env uses a variable that is empty, not set or set below
+#     it, or when an empty exported variable hides that name, because what is left can be another copy's name.
+#     start refuses too, on SQL Server only;
 #   - start checks a changed port even while the service that uses it is running;
 #   - a port range, which start accepts, doesn't make it fail after reset --start has deleted the data;
 #   - SQL Server is refused on a host that isn't amd64, by reset --start before it deletes anything;
@@ -32,7 +32,7 @@ set -euo pipefail
 kit_dir=${1:?usage: assert-no-stack-cases.sh <kit-dir>}
 real_docker=$(command -v docker)
 unset DATABASE_ENGINE DATABASE_TEMPLATE COMPOSE_PROJECT_NAME KIT_PROJECT_NAME
-unset HTTPS_PORT HTTP_PORT PUBLIC_ORIGIN MSSQL_PORT PILOT_SUFFIX pilot_suffix
+unset HTTPS_PORT HTTP_PORT PUBLIC_ORIGIN MSSQL_PORT PILOT_SUFFIX pilot_suffix PILOT_PART PILOT_ON
 
 # The default project, in .env.example, and the one of a second copy of the kit that was given its own name.
 default="kit-no-stack-$$"
@@ -399,6 +399,39 @@ check_cases() {
     sed 's/^KIT_PROJECT_NAME=.*/&${PILOT_SUFFIX:-}/' .env.example >.env
     expect_refusal "$other_kit" "${reset[@]}"
     expect_both_kept
+
+    echo "- the project name in .env uses a variable that is set below it"
+    # shellcheck disable=SC2016
+    sed 's/^KIT_PROJECT_NAME=.*/&${PILOT_SUFFIX:-}\nPILOT_SUFFIX=-second/' .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    PATH="$scratch/no-up:$PATH" expect_refusal "$other_kit" "${reset_start[@]}"
+    PATH="$scratch/no-up:$PATH" expect_refusal "$other_kit" "${start_mssql[@]}"
+    expect_both_kept
+    # It is empty above the name.
+    # shellcheck disable=SC2016
+    sed 's/^KIT_PROJECT_NAME=.*/PILOT_SUFFIX=\n&$PILOT_SUFFIX\nPILOT_SUFFIX=-second/' .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+    # The name uses it through another variable. Without its part, the name left is the default project's.
+    sed -e "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=\$PILOT_PART\nPILOT_SUFFIX=-second/" \
+        -e "s/^KIT_PROJECT_NAME=/PILOT_PART=$default\${PILOT_SUFFIX:-}\n&/" .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+    # Two variables, and neither changes the name without the other.
+    # shellcheck disable=SC2016
+    sed 's/^KIT_PROJECT_NAME=.*/&${PILOT_ON:+$PILOT_SUFFIX}\nPILOT_ON=1\nPILOT_SUFFIX=-second/' \
+        .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+
+    echo "- the project name in .env uses a variable that is set above it"
+    # shellcheck disable=SC2016
+    sed 's/^KIT_PROJECT_NAME=.*/PILOT_SUFFIX=-second\n&${PILOT_SUFFIX:-}/' .env.example >.env
+    expect_reset "$second" "${reset[@]}"
+    expect_kept "$default"
+    expect_container "$default"
+    create_volumes "$second"
+    create_container "$second" .
 
     echo "- an empty variable that the project name doesn't use"
     sed "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=$second/" .env.example >.env
