@@ -20,7 +20,8 @@
 
     If .env is missing, the project is the one whose containers were started from this folder, and the
     next start creates a new .env. If that doesn't settle it, reset changes nothing, even with -Force, and
-    asks for the name in KIT_PROJECT_NAME: the default project may belong to another copy of the kit.
+    asks for the name in KIT_PROJECT_NAME: the default project may belong to another copy of the kit. If
+    there is nothing to delete, it says so, changes nothing, and exits with 0.
 
     The project is the one Compose resolves from .env and session variables (KIT_PROJECT_NAME,
     COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
@@ -86,6 +87,18 @@ if ($Help) {
 
 . (Join-Path $PSScriptRoot 'scripts/lib.ps1')
 
+# Start-KitIfAsked -- with -Start, runs start.ps1 and exits with its exit code.
+function Start-KitIfAsked {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Only runs start.ps1, when the user gave -Start.')]
+    param()
+    if (-not $Start) { return }
+    Write-KitLog ''
+    Write-KitLog 'Starting the stack again (-Start)...'
+    & (Join-Path $KitDir 'start.ps1') -AcceptSqlServerEula:$AcceptSqlServerEula
+    exit $LASTEXITCODE
+}
+
 # Acceptance belongs to a start; a reset alone never involves the license.
 if ($AcceptSqlServerEula -and -not $Start) {
     Stop-KitWithError ('-AcceptSqlServerEula applies only with -Start (it is passed on to start.ps1). ' +
@@ -124,7 +137,6 @@ $project = $model.Project
 if (-not (Test-Path -LiteralPath (Join-Path $KitDir '.env'))) {
     $target = Find-KitProjectWithoutEnv
     $project = $target.Project
-    Write-KitLog "No .env found: resetting Compose project '$project'. ./start.ps1 creates a new .env."
     if ($Start -and $project -cne $target.DefaultProject) {
         Stop-KitWithError ("-Start would create a .env for Compose project '$($target.DefaultProject)', " +
             "not for '$project'. Run reset without -Start, then create .env from .env.example with " +
@@ -150,6 +162,21 @@ if ($Start) {
     }
     Assert-KitPublicOrigin -Model $model
     Assert-KitPortsDistinct -Model $model
+}
+
+# Without .env the project can be the wrong one, so an empty project isn't reported as a reset: the kit's data
+# may still be there under another name. .runtime/ is kept too, as its credentials may belong to that data.
+# Not an error, so that reset, then start, works in a fresh checkout.
+if (-not (Test-Path -LiteralPath (Join-Path $KitDir '.env'))) {
+    if (-not (Test-KitProject -Project $project)) {
+        Write-KitLog "Nothing was deleted: there is no .env, and Compose project '$project' has no containers"
+        Write-KitLog 'or volumes. If this kit had another KIT_PROJECT_NAME, its data is still there: find the'
+        Write-KitLog "name with 'docker volume ls' (<name>_db-data or <name>_mssql-data), then run:"
+        Write-KitLog "  `$env:KIT_PROJECT_NAME = '<name>'; ./reset.ps1; Remove-Item Env:KIT_PROJECT_NAME"
+        Start-KitIfAsked
+        exit 0
+    }
+    Write-KitLog "No .env found: resetting Compose project '$project'. ./start.ps1 creates a new .env."
 }
 
 if (-not $Force) {
@@ -195,9 +222,4 @@ if (Test-Path -LiteralPath $runtimeDir) {
 Write-KitLog ''
 Write-KitLog "Reset complete. $kept"
 
-if ($Start) {
-    Write-KitLog ''
-    Write-KitLog 'Starting the stack again (-Start)...'
-    & (Join-Path $KitDir 'start.ps1') -AcceptSqlServerEula:$AcceptSqlServerEula
-    exit $LASTEXITCODE
-}
+Start-KitIfAsked

@@ -360,7 +360,8 @@ over. This deletes all Ed-Fi API v8 and Configuration Service data in the kit.
 
    If no container was started from this folder (you removed them, or moved or re-downloaded the kit),
    `reset` can't tell this kit's data from another copy's. It then changes nothing and shows how to
-   name the project to delete.
+   name the project to delete. If it says `Nothing was deleted`, it found no data under that name: if
+   you had changed `KIT_PROJECT_NAME`, your old data is still there under the other one.
 3. **Delete `http/.env`** if you created one for the REST Client files. Copy `http/.env.example` again
    after the new stack is running.
 4. **Continue with Setup.** Follow [Setup](../README.md#setup) from the start.

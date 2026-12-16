@@ -67,6 +67,7 @@
 #   kit_find_project_without_env     for reset when .env is missing: sets KIT_FOUND_PROJECT to the project
 #                                     it may delete and KIT_DEFAULT_PROJECT to the one a new .env would
 #                                     have; kit_die if the project could be another copy of the kit's
+#   kit_project_exists <project>     true if <project> has a container (running or not) or a volume
 #   kit_remove_engine_volumes <project>
 #                                     remove any db-data, mssql-data or pgadmin-data volume of
 #                                     <project> left after `down -v`
@@ -944,6 +945,17 @@ kit_find_project_without_env() {
         "below." \
         "To delete the data of '$candidate' anyway, name it and run again:" \
         "KIT_PROJECT_NAME=$candidate ./reset.sh"
+}
+
+# kit_project_exists <project> -- succeeds if <project> has a container, running or not, or a volume. A failed
+# listing is fatal: it must never read as "nothing there". Call it directly, never in $(...).
+kit_project_exists() {
+    local containers
+    containers=$(docker ps -aq --filter "label=com.docker.compose.project=$1" 2>/dev/null) ||
+        kit_die "Could not list the containers of Compose project '$1'. Check that Docker is running, then" \
+            "try again. Nothing was changed."
+    _kit_existing_volumes "$1"
+    [ -n "$containers$KIT_EXISTING_VOLUMES" ]
 }
 
 # kit_remove_engine_volumes <project> -- DMS-1740 decision 7: `down -v` removes only volumes a

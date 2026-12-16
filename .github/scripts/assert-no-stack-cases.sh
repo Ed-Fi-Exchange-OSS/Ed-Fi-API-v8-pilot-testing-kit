@@ -131,6 +131,24 @@ expect_refusal() {
     fi
 }
 
+# expect_nothing_deleted <command> [argument ...] -- the command must succeed, say that it deleted nothing
+# instead of reporting a reset, and keep .runtime/.
+expect_nothing_deleted() {
+    mkdir -p .runtime
+    echo kept >.runtime/bootstrap-credentials.json
+    run "$@"
+    if [ "$status" -ne 0 ] || ! grep -q '^Nothing was deleted: ' <<<"$output" ||
+        grep -q 'Reset complete' <<<"$output"; then
+        fail "expected success and 'Nothing was deleted' from: $*; got exit $status and:"
+        printf '%s\n' "$output"
+    elif [ ! -f .runtime/bootstrap-credentials.json ]; then
+        fail "reset deleted .runtime although it found no data."
+    else
+        echo "OK: reset said that it deleted nothing"
+    fi
+    rm -f .runtime/bootstrap-credentials.json
+}
+
 # check_cases -- every case, with the commands in the arrays start, start_mssql, reset and reset_start.
 check_cases() {
     echo "- a .env from 8.1.0-beta1"
@@ -182,6 +200,13 @@ check_cases() {
     expect_refusal "it has no containers that show where it came from" "${reset[@]}"
     expect_kept "$default"
     KIT_PROJECT_NAME="$default" expect_reset "$default" "${reset[@]}"
+
+    echo "- no .env, and the kit's data is under a name that reset can't know"
+    create_volumes "$second"
+    expect_nothing_deleted "${reset[@]}"
+    KIT_PROJECT_NAME="$default-mistyped" expect_nothing_deleted "${reset[@]}"
+    expect_kept "$second"
+    KIT_PROJECT_NAME="$second" expect_reset "$second" "${reset[@]}"
 
     echo "- SQL Server on an arm64 host"
     create_volumes "$default"

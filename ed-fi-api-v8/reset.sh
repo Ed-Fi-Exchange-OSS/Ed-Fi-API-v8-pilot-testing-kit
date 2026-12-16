@@ -30,7 +30,8 @@ and any provisioned integration credentials become invalid. .env and the TLS cer
 
 If .env is missing, the project is the one whose containers were started from this folder, and the next
 start creates a new .env. If that doesn't settle it, reset changes nothing, even with --force, and asks
-for the name in KIT_PROJECT_NAME: the default project may belong to another copy of the kit.
+for the name in KIT_PROJECT_NAME: the default project may belong to another copy of the kit. If there is
+nothing to delete, it says so, changes nothing, and exits with 0.
 
 The project is the one Compose resolves from .env and exported variables (KIT_PROJECT_NAME,
 COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
@@ -63,6 +64,17 @@ anything is deleted if one fails:
     Server license, --accept-sql-server-eula is needed.
 Without --start, none of that applies.
 EOF
+}
+
+# start_if_asked -- with --start, hands over to ./start.sh and doesn't return.
+start_if_asked() {
+    [ "$start_after" = true ] || return 0
+    kit_log ""
+    kit_log "Starting the stack again (--start)..."
+    if [ "$accept_eula" = true ]; then
+        exec "$SCRIPT_DIR/start.sh" --accept-sql-server-eula
+    fi
+    exec "$SCRIPT_DIR/start.sh"
 }
 
 force=false
@@ -121,7 +133,6 @@ if [ -f "$KIT_DIR/.env" ]; then
 else
     kit_find_project_without_env
     project="$KIT_FOUND_PROJECT"
-    kit_log "No .env found: resetting Compose project '$project'. ./start.sh creates a new .env."
     if [ "$start_after" = true ] && [ "$project" != "$KIT_DEFAULT_PROJECT" ]; then
         kit_die "--start would create a .env for Compose project '$KIT_DEFAULT_PROJECT', not for" \
             "'$project'. Run reset without --start, then create .env from .env.example with" \
@@ -147,6 +158,21 @@ if [ "$start_after" = true ]; then
     fi
     kit_check_public_origin
     kit_check_ports_distinct
+fi
+
+# Without .env the project can be the wrong one, so an empty project isn't reported as a reset: the kit's data
+# may still be there under another name. .runtime/ is kept too, as its credentials may belong to that data.
+# Not an error, so that reset, then start, works in a fresh checkout.
+if [ ! -f "$KIT_DIR/.env" ]; then
+    if ! kit_project_exists "$project"; then
+        kit_log "Nothing was deleted: there is no .env, and Compose project '$project' has no containers"
+        kit_log "or volumes. If this kit had another KIT_PROJECT_NAME, its data is still there: find the"
+        kit_log "name with 'docker volume ls' (<name>_db-data or <name>_mssql-data), then run:"
+        kit_log "  KIT_PROJECT_NAME=<name> ./reset.sh"
+        start_if_asked
+        exit 0
+    fi
+    kit_log "No .env found: resetting Compose project '$project'. ./start.sh creates a new .env."
 fi
 
 if [ "$force" != true ]; then
@@ -187,11 +213,4 @@ fi
 kit_log ""
 kit_log "Reset complete. $kept"
 
-if [ "$start_after" = true ]; then
-    kit_log ""
-    kit_log "Starting the stack again (--start)..."
-    if [ "$accept_eula" = true ]; then
-        exec "$SCRIPT_DIR/start.sh" --accept-sql-server-eula
-    fi
-    exec "$SCRIPT_DIR/start.sh"
-fi
+start_if_asked

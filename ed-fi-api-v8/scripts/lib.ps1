@@ -70,6 +70,7 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Find-KitProjectWithoutEnv            for reset when .env is missing: an object with Project, the project
                                           it may delete, and DefaultProject, the one a new .env would
                                           have; fatal if the project could be another copy of the kit's
+    Test-KitProject -Project P           true if P has a container (running or not) or a volume
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
                                           left after `down -v`
     Assert-KitDatabaseVolume -Model M    error, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
@@ -977,6 +978,19 @@ function Find-KitProjectWithoutEnv {
         "belong to another copy of the kit: $origin. Nothing was changed. If this kit had another " +
         "KIT_PROJECT_NAME, use that name below. To delete the data of '$candidate' anyway, name it and run " +
         "again: $rerun")
+}
+
+# Test-KitProject -Project P -- true if P has a container, running or not, or a volume. A failed listing
+# is fatal: it must never read as "nothing there".
+function Test-KitProject {
+    param([Parameter(Mandatory)][string] $Project)
+    $containers = @(& docker ps -aq --filter "label=com.docker.compose.project=$Project" 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        Stop-KitWithError ("Could not list the containers of Compose project '$Project'. Check that Docker " +
+            'is running, then try again. Nothing was changed.')
+    }
+    $volumes = @(Get-KitExistingVolumes -Project $Project)
+    return ($containers.Count + $volumes.Count) -gt 0
 }
 
 # Remove-KitEngineVolume -Project P -- DMS-1740 decision 7: `down -v` removes only volumes a selected
