@@ -21,8 +21,8 @@
     3. Reads the configuration the way Compose resolves it (.env plus session variables), and stops,
        changing nothing, if the selected database engine doesn't match an existing database:
        switching between PostgreSQL and SQL Server needs reset.ps1 first.
-    4. On SQL Server: stops if the project name uses a variable that isn't set. Then checks that Docker
-       runs on an amd64 host, then MSSQL_BASE_IMAGE, SQLCMD_VERSION,
+    4. On SQL Server: stops if the project name is empty or uses a variable that is empty or not set.
+       Then checks that Docker runs on an amd64 host, then MSSQL_BASE_IMAGE, SQLCMD_VERSION,
        SQLCMD_SHA256, MSSQL_SA_PASSWORD and MSSQL_DB_NAME, and that no .env value has a
        '$' that should be written '$$'. Then asks you to accept the SQL Server license terms.
        It asks on every SQL Server start; the answer is never saved to a file.
@@ -127,7 +127,7 @@ try {
     # 3. The candidate model (the options, nothing else added) says whether this is a SQL Server start.
     #    A switch of an initialized stack is sent to reset before anything is asked.
     $candidate = Get-KitComposeModel -Values $optionValues
-    if ($candidate.Engine -ceq 'mssql') { Assert-KitProjectResolved -Model $candidate }
+    if ($candidate.Engine -ceq 'mssql') { Assert-KitProjectResolved -Model $candidate -Values $optionValues }
     Assert-KitEngineVolume -Project $candidate.Project -Engine $candidate.Engine -StartHint $startHint
 
     # 4. SQL Server: required values, then the license (DMS-1740 decision 11). The acceptance goes into

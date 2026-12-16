@@ -16,6 +16,10 @@
 # missing file than later ones. So it also checks, with both, that the Bash and the PowerShell library
 # recognize that message and name the setting.
 #
+# Both libraries also have Compose say which variables in the project name are empty, with syntax that the
+# kit's Compose files don't use. So it checks, with both versions, that they refuse an empty one and accept
+# one with a value.
+#
 # Usage: assert-minimum-compose.sh <kit-dir>    in a checkout without a .env, so .env.example is read.
 
 set -euo pipefail
@@ -87,6 +91,37 @@ for shell in bash pwsh; do
         if ! grep -q 'DATABASE_ENGINE must be postgresql or mssql' <<<"$output"; then
             echo "FAIL: with Compose $(DOCKER_CONFIG="$config" docker compose version --short), it says:"
             printf '%s\n' "$output"
+            failed=1
+        fi
+    done
+done
+
+# project_name bash|pwsh -- what that shell's library says about a project name that ends in $PILOT_SUFFIX, in
+# a copy of the kit.
+cp -R "$kit_dir" "$scratch/kit"
+# shellcheck disable=SC2016  # Compose expands this
+sed 's/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=kit-name$PILOT_SUFFIX/' "$kit_dir/.env.example" \
+    >"$scratch/kit/.env"
+project_name() {
+    # shellcheck disable=SC2016  # the inner shells expand these
+    case "$1" in
+        bash) bash -c '. "$1"; kit_compose_model; kit_check_project_resolved
+            echo "project: $KIT_MODEL_PROJECT"' - "$scratch/kit/scripts/lib.sh" ;;
+        pwsh) KIT_LIB="$scratch/kit/scripts/lib.ps1" pwsh -NoProfile -Command '. $env:KIT_LIB
+            $model = Get-KitComposeModel; Assert-KitProjectResolved -Model $model
+            "project: $($model.Project)"' ;;
+    esac 2>&1 || true
+}
+
+for shell in bash pwsh; do
+    echo "A project name with an empty variable, $shell"
+    for config in "$scratch/config" "${DOCKER_CONFIG:-$HOME/.docker}"; do
+        empty=$(PILOT_SUFFIX="" DOCKER_CONFIG="$config" project_name "$shell")
+        full=$(PILOT_SUFFIX=-second DOCKER_CONFIG="$config" project_name "$shell")
+        if ! grep -q 'which may belong to another copy of the kit' <<<"$empty" ||
+            ! grep -qx 'project: kit-name-second' <<<"$full"; then
+            echo "FAIL: with Compose $(DOCKER_CONFIG="$config" docker compose version --short), it says:"
+            printf '%s\n' "$empty" "$full"
             failed=1
         fi
     done

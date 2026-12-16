@@ -226,10 +226,15 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh --force --start --accept-sql-server-eula   # the same on SQL Server, with no terminal
 ```
 
-Reset also changes nothing, even with `--force`, if `KIT_PROJECT_NAME` (or `COMPOSE_PROJECT_NAME`) uses a
-variable that isn't set. With `KIT_PROJECT_NAME=edfi-pilot$SUFFIX` and no `SUFFIX`, Compose resolves
-`edfi-pilot`, which can be another copy of the kit on the same host. Write the full name in `.env`, or set
-the variable, and run reset again.
+Reset also changes nothing, even with `--force`, if `KIT_PROJECT_NAME` is empty, or if it (or
+`COMPOSE_PROJECT_NAME`) uses a variable that is empty or not set. With `KIT_PROJECT_NAME=edfi-pilot$SUFFIX`,
+or `edfi-pilot${SUFFIX:-}`, and no value in `SUFFIX`, Compose resolves `edfi-pilot`, which can be another copy
+of the kit on the same host. Write the full name in `.env`, or give the variable a value, and run reset again.
+
+If the full name is already in `.env`, something in your shell replaces it: an empty `KIT_PROJECT_NAME` or
+`COMPOSE_PROJECT_NAME`, or `COMPOSE_DISABLE_ENV_FILE` or `COMPOSE_ENV_FILES`, which keep Compose from reading
+`.env`. Remove it with `unset NAME`, or `Remove-Item Env:NAME` in PowerShell, where `$env:NAME = ''` can leave
+the variable empty instead of removing it.
 
 With `--start`, reset first makes some of start's checks on the configuration, and stops before
 deleting anything if one fails. It refuses a `DATABASE_ENGINE` that is exported (or, in PowerShell,

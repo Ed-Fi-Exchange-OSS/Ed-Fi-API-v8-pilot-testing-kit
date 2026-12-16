@@ -43,7 +43,6 @@
 #                                     KIT_MODEL_HTTP_PORT, KIT_MODEL_NGINX_ADDRESS,
 #                                     KIT_MODEL_PUBLIC_ORIGIN, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
 #                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_UNSET_REFERENCE,
-#                                     KIT_MODEL_PROJECT_UNRESOLVED,
 #                                     KIT_MODEL_MSSQL_DB_NAME,
 #                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET, KIT_MODEL_MSSQL_SA_PASSWORD_OK
 #                                     and KIT_MODEL_MSSQL_SA_PASSWORD_STRONG; kit_die on an invalid
@@ -54,8 +53,10 @@
 #   kit_check_exported_options <engine-option> <template-option>
 #                                     kit_die on an exported empty DATABASE_ENGINE, or an option whose
 #                                     variable is exported with a different value
-#   kit_check_project_resolved       kit_die if the project name uses a variable that isn't set, so it may be
-#                                     another kit's
+#   kit_check_project_resolved [NAME=value...]
+#                                     kit_die if the project name is empty or uses a variable that is empty
+#                                     or not set, so it may be another kit's; the values are those given to
+#                                     kit_compose_model
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
 #   kit_check_mssql_required         kit_die if Docker doesn't run on an amd64 host, or if the model's
@@ -630,41 +631,78 @@ _kit_compose_config_failed() {
         "output."
 }
 
-# _kit_compose_config [NAME=value | -NAME ...] -- `docker compose config` from KIT_DIR, with
-# kit_compose_model's per-call values. A subshell, so the caller's environment doesn't change.
-_kit_compose_config() (
-    env_args=()
-    [ -f "$(_kit_env_file)" ] || env_args=(--env-file .env.example)
-    cd "$KIT_DIR" || exit 1
+# _kit_export_values [NAME=value | -NAME ...] -- kit_compose_model's per-call values. Call it in a subshell.
+_kit_export_values() {
+    local _kcm_arg
     for _kcm_arg in "$@"; do
         case "$_kcm_arg" in
             -*) unset "${_kcm_arg#-}" ;;
             *)
-                # Bash can't assign some names, such as UID: those are exported with the value they have.
+                # Bash can't assign some names, such as UID, and says so: those are exported as they are.
                 # shellcheck disable=SC2163  # exports the NAME=value argument, by design
-                export "$_kcm_arg" || export "${_kcm_arg%%=*}"
+                export "$_kcm_arg" 2>/dev/null || export "${_kcm_arg%%=*}"
                 ;;
         esac
     done
+}
+
+# _kit_compose_config [NAME=value | -NAME ...] -- `docker compose config` from KIT_DIR, with those values.
+_kit_compose_config() (
+    env_args=()
+    [ -f "$(_kit_env_file)" ] || env_args=(--env-file .env.example)
+    cd "$KIT_DIR" || exit 1
+    _kit_export_values "$@"
     docker compose ${env_args[@]+"${env_args[@]}"} config
 )
 
-# _kit_project_unresolved <project> <stderr> [NAME=value | -NAME ...] -- succeeds if the project name that
-# Compose resolved with these per-call values depends on a variable that isn't set. Compose's warnings, in
-# <stderr>, name the variable but not the setting that uses it, and the kit doesn't parse .env itself. So this
-# reads the configuration again with each of those variables set to 0, which is valid in a name and in a port,
-# and compares the project. If that can't be told, it succeeds too: reset must not delete on a guess. The
-# names can be part of a password (NFR-SEC-3), so they are never printed or passed as a program's argument.
-_kit_project_unresolved() {
-    local project="$1" err="$2" names name config
-    local -a values=()
-    shift 2
-    names=$(printf '%s\n' "$err" |
-        sed -nE 's/^.*"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\..*$/\1/p' | sort -u)
-    [ -n "$names" ] || return 0
-    for name in $names; do values+=("$name=0"); done
-    config=$(_kit_compose_config "$@" "${values[@]}" 2>/dev/null) || return 0
-    [ "$(_kit_model_field "$config" - 0 name)" != "$project" ]
+# _kit_project_incomplete <project> [NAME=value | -NAME ...] -- succeeds if the project name that Compose
+# resolved with these per-call values isn't the full name: a variable it uses is empty or not set, or the name
+# in .env wasn't used. If that can't be told, it succeeds too: reset must not delete on a guess. Compose
+# doesn't warn about an empty variable, so this asks it, with a Compose file that has only the project name
+# and, for each variable, whether it has a value ("NAME=set" or "NAME="). Then it reads that again with 0,
+# which is valid in a name, for each variable without one, and compares the project.
+#   - The variables are all those after a '$' in .env. This is the one place that looks for something in .env
+#     itself, and it takes only names: Compose decides which have a value and what the project becomes.
+#   - Those that Compose warns about count as well: one defined only below the name has a value, but the name
+#     doesn't get it.
+#   - If a variable still has no value in the second read, the environment couldn't give it one (on Windows,
+#     where letter case doesn't count there but does to Compose), so that can't be told either.
+#   - An empty COMPOSE_PROJECT_NAME is removed: Compose ignores it, so it can only hide the one in .env.
+#     COMPOSE_DISABLE_ENV_FILE and COMPOSE_ENV_FILES are removed because they keep Compose from reading .env.
+# The names can be part of a password (NFR-SEC-3), so they are never printed or passed as an argument.
+_kit_project_incomplete() {
+    local project="$1" names name file out empty pass
+    local -a values
+    shift
+    values=("$@" -COMPOSE_DISABLE_ENV_FILE -COMPOSE_ENV_FILES)
+    [ -n "${COMPOSE_PROJECT_NAME:-}" ] || values+=(-COMPOSE_PROJECT_NAME)
+    # grep fails when .env has none, which is the usual case.
+    names=$(LC_ALL=C grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "$(_kit_env_file)" |
+        tr -d '{$' | LC_ALL=C sort -u) || true
+    file="name: \${KIT_PROJECT_NAME:-$project}
+services:
+  names:
+    image: none
+    command:
+      - \"KIT_PROJECT_NAME=\${KIT_PROJECT_NAME-set}\""
+    for name in $names; do
+        file="$file
+      - \"$name=\${$name:+set}\""
+    done
+    for pass in 1 2; do
+        out=$(
+            cd "$KIT_DIR" || exit 1
+            _kit_export_values "${values[@]}"
+            printf '%s\n' "$file" | docker compose -f - config 2>&1
+        ) || return 0
+        empty=$(printf '%s\n' "$out" | sed -nE \
+            -e 's/^ *- ([A-Za-z_][A-Za-z0-9_]*)=$/\1/p' \
+            -e 's/^.*"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\..*$/\1/p' | LC_ALL=C sort -u)
+        [ -n "$empty" ] || break
+        [ "$pass" -eq 1 ] || return 0
+        for name in $empty; do values+=("$name=0"); done
+    done
+    [ "$(_kit_model_field "$out" - 0 name)" != "$project" ]
 }
 
 # kit_compose_model [NAME=value | -NAME ...] -- reads Compose's resolved model, from KIT_DIR, in
@@ -689,8 +727,6 @@ _kit_project_unresolved() {
 #   KIT_MODEL_UNSET_REFERENCE        true/false: Compose warned that a '$NAME' it read isn't set, so it
 #                                    dropped that part of a value. The warning's text is never kept: the
 #                                    name can be part of a password
-#   KIT_MODEL_PROJECT_UNRESOLVED     true/false: the project name depends on such a variable, or that
-#                                    can't be told (_kit_project_unresolved)
 #   KIT_MODEL_MSSQL_DB_NAME          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
 #   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD has only characters the kit
@@ -719,11 +755,6 @@ kit_compose_model() {
         *'variable is not set. Defaulting to a blank string'*) KIT_MODEL_UNSET_REFERENCE=true ;;
     esac
     KIT_MODEL_PROJECT=$(_kit_model_field "$model" - 0 name)
-    KIT_MODEL_PROJECT_UNRESOLVED=false
-    if [ "$KIT_MODEL_UNSET_REFERENCE" = true ] &&
-        _kit_project_unresolved "$KIT_MODEL_PROJECT" "$err" "$@"; then
-        KIT_MODEL_PROJECT_UNRESOLVED=true
-    fi
     err=""
 
     KIT_MODEL_ENGINE=$(_kit_model_field "$model" config 6 AppSettings__Datastore)
@@ -795,15 +826,18 @@ kit_check_exported_options() {
     fi
 }
 
-# kit_check_project_resolved -- after kit_compose_model: with KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX
-# not set, Compose resolves edfi-pilot, which can be another copy of the kit on this host. reset always calls
-# this, before it deletes anything. start calls it on SQL Server only: a PostgreSQL .env like that has always
-# started, and must keep working. Assert-KitProjectResolved in lib.ps1 does the same.
+# kit_check_project_resolved [NAME=value | -NAME ...] -- after kit_compose_model, with the same values: with
+# KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX empty or not set, Compose resolves edfi-pilot, which can be
+# another copy of the kit on this host. reset always calls this, before it deletes anything. start calls it on
+# SQL Server only: a PostgreSQL .env like that has always started, and must keep working. It isn't part of the
+# model because it needs reads of its own. Assert-KitProjectResolved in lib.ps1 does the same.
+# shellcheck disable=SC2120  # the per-call values are optional; reset passes none
 kit_check_project_resolved() {
-    [ "$KIT_MODEL_PROJECT_UNRESOLVED" = false ] ||
-        kit_die "KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) uses a variable that isn't set, so Compose" \
-            "resolved project '$KIT_MODEL_PROJECT', which may belong to another copy of the kit. Write the" \
-            "full name in .env, or set that variable, and run again. Nothing was changed."
+    ! _kit_project_incomplete "$KIT_MODEL_PROJECT" "$@" ||
+        kit_die "Compose resolved project '$KIT_MODEL_PROJECT', which may belong to another copy of the" \
+            "kit: KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) is empty, uses a variable that isn't set or is" \
+            "empty, or isn't read from .env. Write the full name in .env, unset what this shell exports for" \
+            "it, and run again. Nothing was changed."
 }
 
 # _kit_volume_list_failed <project> [volume] -- kit_die: `docker volume ls` failed for <project>. An

@@ -10,8 +10,9 @@
 #   - reset works without a .env, as that guide has participants do, and deletes both engines' volumes, but
 #     never those of another copy of the kit on the same host, which it can't always tell apart by name, or
 #     of another Compose file run from the kit folder;
-#   - reset deletes nothing when the project name in .env uses a variable that isn't set, because without that
-#     part it can be another copy's name. start refuses too, on SQL Server only;
+#   - reset deletes nothing when the project name in .env uses a variable that is empty or not set, or when an
+#     empty exported variable hides that name, because what is left can be another copy's name. start refuses
+#     too, on SQL Server only;
 #   - start checks a changed port even while the service that uses it is running;
 #   - a port range, which start accepts, doesn't make it fail after reset --start has deleted the data;
 #   - SQL Server is refused on a host that isn't amd64, by reset --start before it deletes anything;
@@ -22,7 +23,7 @@
 # containers are one that Compose creates but never starts (in one case a small container that only sleeps
 # stands in for a running database), and stubs of `docker` answer for another
 # architecture and for `docker compose up`. Everything runs in temporary copies of the kit, whose .env.example
-# names Compose projects of their own, so a .env or a stack of the checkout is never touched.
+# and compose.yml name Compose projects of their own, so a .env or a stack of the checkout is never touched.
 #
 # Usage: assert-no-stack-cases.sh <kit-dir>    on Linux, with pwsh installed.
 
@@ -65,6 +66,13 @@ cp -R "$kit_dir" "$scratch/kit"
 cd "$scratch/kit"
 rm -f .env
 sed -i "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=$default/" .env.example
+# compose.yml's own default too: some cases leave the name empty, and Compose then uses that default. If
+# reset's check ever failed there, it would delete the data of a real kit on this machine.
+sed -i "s/:-edfi-pilot}/:-$default}/" compose.yml
+grep -qF "name: \${KIT_PROJECT_NAME:-$default}" compose.yml || {
+    echo "ERROR: could not change the default project in compose.yml." >&2
+    exit 1
+}
 cp -R "$scratch/kit" "$scratch/other"
 
 cat >"$scratch/one-container.yml" <<'YAML'
@@ -145,6 +153,29 @@ expect_container() {
 # expect_kept <project> -- both of the project's volumes must still exist.
 expect_kept() {
     [ "$(volumes "$1" | wc -l)" -eq 2 ] || fail "the data of project $1 was deleted."
+}
+
+# create_credentials -- a bootstrap and an integration credential file in both copies of the kit.
+create_credentials() {
+    local folder
+    for folder in . "$scratch/other"; do
+        mkdir -p "$folder/.runtime/credentials"
+        echo kept >"$folder/.runtime/bootstrap-credentials.json"
+        echo kept >"$folder/.runtime/credentials/sis.json"
+    done
+}
+
+# expect_both_kept -- both projects' volumes and containers, and both copies' credential files, must still
+# exist.
+expect_both_kept() {
+    local file
+    expect_kept "$default"
+    expect_kept "$second"
+    expect_container "$default"
+    expect_container "$second"
+    for file in {.,"$scratch/other"}/.runtime/{bootstrap-credentials.json,credentials/sis.json}; do
+        [ -f "$file" ] || fail "the credential file $file was deleted."
+    done
 }
 
 # expect_reset <project> <command> [argument ...] -- the command must succeed and leave nothing of <project>.
@@ -335,6 +366,47 @@ check_cases() {
     expect_kept "$default"
     KIT_PROJECT_NAME="$default" expect_reset "$default" "${reset[@]}"
     expect_up "${start[@]}"
+
+    echo "- the project name in .env uses a variable that is empty"
+    local other_kit="which may belong to another copy of the kit"
+    rm -f .env
+    create_volumes "$default"
+    create_container "$default" "$scratch/other"
+    create_volumes "$second"
+    create_container "$second" .
+    create_credentials
+    # shellcheck disable=SC2016  # Compose expands this
+    sed 's/^KIT_PROJECT_NAME=.*/&$PILOT_SUFFIX/' .env.example >.env
+    PILOT_SUFFIX="" expect_refusal "$other_kit" "${reset[@]}"
+    PILOT_SUFFIX="" PATH="$scratch/no-up:$PATH" expect_refusal "$other_kit" "${reset_start[@]}"
+    PILOT_SUFFIX="" PATH="$scratch/no-up:$PATH" expect_refusal "$other_kit" "${start_mssql[@]}"
+    expect_both_kept
+    # shellcheck disable=SC2016
+    sed 's/^KIT_PROJECT_NAME=.*/PILOT_SUFFIX=\n&$PILOT_SUFFIX/' .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+
+    echo "- the project name is complete in .env, but exported empty"
+    sed "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=$second/" .env.example >.env
+    KIT_PROJECT_NAME="" expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+    sed "s/^KIT_PROJECT_NAME=.*/&\nCOMPOSE_PROJECT_NAME=$second/" .env.example >.env
+    COMPOSE_PROJECT_NAME="" expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+
+    echo "- the project name in .env has an empty default for a variable that isn't set"
+    # shellcheck disable=SC2016
+    sed 's/^KIT_PROJECT_NAME=.*/&${PILOT_SUFFIX:-}/' .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+
+    echo "- an empty variable that the project name doesn't use"
+    sed "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=$second/" .env.example >.env
+    PILOT_SUFFIX="" COMPOSE_PROJECT_NAME="" DOCKER_CONTEXT="" expect_reset "$second" "${reset[@]}"
+    expect_kept "$default"
+    expect_container "$default"
+    rm -rf .env "$scratch/other/.runtime"
+    remove_projects
 
     echo "- only a password in .env uses a variable that isn't set"
     create_volumes "$default"
