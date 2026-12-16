@@ -31,9 +31,10 @@ Starts the Ed-Fi API v8 pilot kit:
   3. Reads the configuration the way Compose resolves it (.env plus exported variables), and stops,
      changing nothing, if the selected database engine doesn't match an existing database: switching
      between PostgreSQL and SQL Server needs ./reset.sh first.
-  4. On SQL Server: checks MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256, MSSQL_SA_PASSWORD and
-     MSSQL_DB_NAME, and that no .env value has a '$' that should be written '$$'. Then asks you to
-     accept the SQL Server license terms. It asks on every SQL Server start; the answer is never saved.
+  4. On SQL Server: checks that Docker runs on an amd64 host, then MSSQL_BASE_IMAGE, SQLCMD_VERSION,
+     SQLCMD_SHA256, MSSQL_SA_PASSWORD and MSSQL_DB_NAME, and that no .env value has a
+     '$' that should be written '$$'. Then asks you to accept the SQL Server license terms. It
+     asks on every SQL Server start; the answer is never saved.
   5. Stops, naming the .env variables to change, if HTTPS_PORT, HTTP_PORT, or the database port
      (POSTGRES_PORT or MSSQL_PORT) is already in use on this host, or if two of them are the same
      port on the same address (PUBLIC_ORIGIN must carry the same port as HTTPS_PORT).

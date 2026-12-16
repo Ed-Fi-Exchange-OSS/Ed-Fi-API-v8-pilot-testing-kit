@@ -55,7 +55,8 @@
 #                                     variable is exported with a different value
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
-#   kit_check_mssql_required         kit_die if the model's MSSQL_BASE_IMAGE, SQLCMD_VERSION,
+#   kit_check_mssql_required         kit_die if Docker doesn't run on an amd64 host, or if the model's
+#                                     MSSQL_BASE_IMAGE, SQLCMD_VERSION,
 #                                     SQLCMD_SHA256 or MSSQL_SA_PASSWORD is empty, a .env value has an
 #                                     unescaped '$' before an unset name, MSSQL_SA_PASSWORD
 #                                     has a character the kit doesn't accept or doesn't meet SQL
@@ -591,10 +592,11 @@ _kit_mssql_db_name_valid() {
 _kit_compose_config_failed() {
     local err missing port
     err=$(printf '%s\n' "$1" | tr -d '\r')
-    # The engine picks the included compose.db-<engine>.yml. The kit's own two exist, so an error that
-    # names one of those is about something else.
+    # The engine picks the included compose.db-<engine>.yml and its .env; Compose 2.22 and 2.23 name the
+    # missing .env, later versions the .yml. The kit's own two exist, so an error that names one of those
+    # is about something else.
     if printf '%s\n' "$err" | grep -vE 'compose\.db-(postgresql|mssql)\.' |
-        grep -q 'compose\.db-.*\.yml'; then
+        grep -qE 'compose\.db-.*\.(yml|env)'; then
         kit_die "DATABASE_ENGINE must be postgresql or mssql (lowercase). Fix it in .env (or the" \
             "environment) and run again."
     fi
@@ -602,7 +604,16 @@ _kit_compose_config_failed() {
     missing=$(printf '%s\n' "$err" |
         sed -nE 's/^(.* )?required variable ([A-Z0-9_]+) is missing a value: \2 must be set in \.env$/\2/p' |
         head -n1)
-    [ -z "$missing" ] || kit_die "$missing must be set in .env."
+    if [ -n "$missing" ]; then
+        # Only beta1's .env has CMS_* names. This only picks the wording; nothing is decided from .env.
+        if grep -q '^CMS_' "$(_kit_env_file)" 2>/dev/null; then
+            kit_die "$missing is not set, and .env has beta1's CMS_* variable names. This looks like a" \
+                "beta1 .env, which also pins beta1 images, so don't add the missing variables to it." \
+                "Delete .env and run ./reset.sh --force, then see 'Upgrading from 8.1.0-beta1' in" \
+                "docs/troubleshooting.md. Nothing was changed."
+        fi
+        kit_die "$missing must be set in .env."
+    fi
     port=$(printf '%s\n' "$err" | sed -nE 's/^invalid hostPort: ([^ ]+)$/\1/p' | head -n1)
     [ -z "$port" ] || kit_die "A port in .env is not a valid port number: $port."
     kit_die "Compose could not read .env or a Compose file. Its message isn't shown here because it can" \
@@ -796,8 +807,20 @@ kit_check_engine_volumes() {
 # requires these (so stop and reset still parse an older .env), so start does. KIT_MODEL_UNSET_REFERENCE
 # is refused here, on SQL Server only: a PostgreSQL .env with an unescaped '$' has always started (with
 # the shortened value), and must keep working. It comes before the password checks, which would
-# otherwise report a password such as '$Name1' as empty.
+# otherwise report a password such as '$Name1' as empty. The host comes first: on another architecture no
+# setting helps (FR-PLAT-4). Docker's own architecture is read, not this shell's, because the images run
+# there.
 kit_check_mssql_required() {
+    local arch
+    arch=$(docker info --format '{{.Architecture}}' 2>/dev/null) ||
+        kit_die "Could not read Docker's architecture (docker info failed). Check that Docker is" \
+            "running, then try again. Nothing was started."
+    case "$arch" in
+        x86_64 | amd64) ;;
+        *) kit_die "SQL Server needs an amd64 host, because Microsoft publishes its container image for" \
+            "amd64 only; Docker reports '$arch'. On this machine, use PostgreSQL" \
+            "(DATABASE_ENGINE=postgresql). Nothing was started." ;;
+    esac
     [ "$KIT_MODEL_MSSQL_BASE_IMAGE_SET" = true ] ||
         kit_die "MSSQL_BASE_IMAGE is empty. Copy it from .env.example into .env (it pins the SQL" \
             "Server base image the kit builds its database image from). Nothing was started."

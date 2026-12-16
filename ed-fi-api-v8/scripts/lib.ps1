@@ -58,7 +58,8 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           whose variable is exported with a different value
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
-    Assert-KitSqlServerRequired -Model M fatal if M's MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256
+    Assert-KitSqlServerRequired -Model M fatal if Docker doesn't run on an amd64 host, or if M's
+                                          MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256
                                           or MSSQL_SA_PASSWORD is empty, a .env value has an
                                           unescaped '$' before an unset name, MSSQL_SA_PASSWORD has a
                                           character the kit doesn't accept or doesn't meet SQL
@@ -580,10 +581,12 @@ function Stop-KitComposeConfigError {
         Justification = 'Only writes to stderr and exits; the Stop- verb triggers this rule but no state is mutated.')]
     param([string[]] $Lines = @())
     $Lines = @($Lines | ForEach-Object { "$_" -split '\r?\n' })
-    # The engine picks the included compose.db-<engine>.yml. The kit's own two exist, so an error that
-    # names one of those is about something else.
+    # The engine picks the included compose.db-<engine>.yml and its .env; Compose 2.22 and 2.23 name the
+    # missing .env, later versions the .yml. The kit's own two exist, so an error that names one of those
+    # is about something else.
     if (@($Lines | Where-Object {
-                $_ -cnotmatch 'compose\.db-(postgresql|mssql)\.' -and $_ -cmatch 'compose\.db-.*\.yml'
+                $_ -cnotmatch 'compose\.db-(postgresql|mssql)\.' -and
+                $_ -cmatch 'compose\.db-.*\.(yml|env)'
             }).Count -gt 0) {
         Stop-KitWithError ('DATABASE_ENGINE must be postgresql or mssql (lowercase). Fix it in .env (or ' +
             'the environment) and run again.')
@@ -592,7 +595,17 @@ function Stop-KitComposeConfigError {
     $required = '^(?:.* )?required variable ([A-Z0-9_]+) is missing a value: \1 must be set in \.env$'
     foreach ($line in $Lines) {
         if ($line -cmatch $required) {
-            Stop-KitWithError "$($Matches[1]) must be set in .env."
+            $missing = $Matches[1]
+            # Only beta1's .env has CMS_* names. This only picks the wording; nothing is decided from .env.
+            $envFile = Get-KitEnvFile
+            if ((Test-Path -LiteralPath $envFile) -and
+                (Select-String -LiteralPath $envFile -Pattern '^CMS_' -CaseSensitive -Quiet)) {
+                Stop-KitWithError ("$missing is not set, and .env has beta1's CMS_* variable names. This " +
+                    "looks like a beta1 .env, which also pins beta1 images, so don't add the missing " +
+                    'variables to it. Delete .env and run ./reset.ps1 -Force, then see ' +
+                    "'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed.")
+            }
+            Stop-KitWithError "$missing must be set in .env."
         }
     }
     foreach ($line in $Lines) {
@@ -789,9 +802,20 @@ function Assert-KitEngineVolume {
 # stop and reset still parse an older .env), so start does. UnsetReference is refused here, on SQL Server
 # only: a PostgreSQL .env with an unescaped '$' has always started (with the shortened value), and must
 # keep working. It comes before the password checks, which would otherwise report a password such as
-# '$Name1' as empty.
+# '$Name1' as empty. The host comes first: on another architecture no setting helps (FR-PLAT-4). Docker's
+# own architecture is read, not this session's, because the images run there.
 function Assert-KitSqlServerRequired {
     param([Parameter(Mandatory)] $Model)
+    $arch = "$(& docker info --format '{{.Architecture}}' 2>$null)".Trim()
+    if ($LASTEXITCODE -ne 0) {
+        Stop-KitWithError ("Could not read Docker's architecture (docker info failed). Check that Docker " +
+            'is running, then try again. Nothing was started.')
+    }
+    if ($arch -cnotin @('x86_64', 'amd64')) {
+        Stop-KitWithError ('SQL Server needs an amd64 host, because Microsoft publishes its container ' +
+            "image for amd64 only; Docker reports '$arch'. On this machine, use PostgreSQL " +
+            '(DATABASE_ENGINE=postgresql). Nothing was started.')
+    }
     if (-not $Model.MssqlBaseImageSet) {
         Stop-KitWithError ('MSSQL_BASE_IMAGE is empty. Copy it from .env.example into .env (it pins the ' +
             'SQL Server base image the kit builds its database image from). Nothing was started.')

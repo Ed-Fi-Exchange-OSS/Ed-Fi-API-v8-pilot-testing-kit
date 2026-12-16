@@ -167,10 +167,11 @@ These apply only with `DATABASE_ENGINE=mssql`; see
   you already run is unlikely to collide. If something holds it anyway, set `MSSQL_PORT` to a free
   port in `.env` and start again (see [Port conflicts](#port-conflicts)).
 - **The database image doesn't build.** The build downloads `MSSQL_BASE_IMAGE` from
-  `mcr.microsoft.com`; a network that blocks it fails the build with a pull error. SQL Server isn't
-  supported on arm64 hosts (for example Apple Silicon): Microsoft publishes its container image for
-  amd64 only. To retry the build alone, run `docker compose build db` (with `DATABASE_ENGINE=mssql`
-  in `.env`).
+  `mcr.microsoft.com`; a network that blocks it fails the build with a pull error. To retry the
+  build alone, run `docker compose build db` (with `DATABASE_ENGINE=mssql` in `.env`).
+- **`start` says `SQL Server needs an amd64 host`.** SQL Server isn't supported on arm64 hosts (for
+  example Apple Silicon): Microsoft publishes its container image for amd64 only. Use PostgreSQL on
+  that machine.
 - **The `db` service never becomes healthy.** `db` is healthy only once SQL Server is running and the
   database `MSSQL_DB_NAME` is online with snapshot isolation on. `start` waits about 6 minutes for that
   before it fails. Read its log:
@@ -341,8 +342,9 @@ over. This deletes all Ed-Fi API v8 and Configuration Service data in the kit.
    Remove-Item .env
    ```
 
-2. **Reset.** `reset` creates a new `.env` when one is missing, then removes the containers and
-   volumes:
+2. **Reset.** This removes the containers and volumes. With no `.env`, `reset` uses the settings in
+   `.env.example`; the next `start` creates your new `.env`. If you had changed `KIT_PROJECT_NAME`,
+   export the old value for this step, or `reset` looks for the default project instead:
 
    ```shell
    # Bash

@@ -86,6 +86,10 @@ log "$STEP_CHECK" "dms.EffectiveSchema not present, provisioning"
 # api-schema-tools' --connection-string argument, the kit's one accepted exception to "no secrets
 # in argv": SchemaTools has no other way to take it, and it stays inside this one-shot container.
 # It is never echoed or logged.
+#
+# --timeout is the limit for each SQL command, in seconds. SchemaTools' default is 300, and on SQL Server
+# one batch creates nearly every table, constraint and index, so a slow host could exceed it. The DDL is
+# one transaction, so every retry would start over and fail the same way.
 # ------------------------------------------------------------------------------------------------
 
 DIALECT=$(kit_db_provision_dialect)
@@ -96,6 +100,7 @@ api-schema-tools ddl provision \
     --connection-string "$CONNECTION_STRING" \
     --dialect "$DIALECT" \
     --create-database \
+    --timeout 1800 \
     || die "$STEP_PROVISION" "api-schema-tools ddl provision failed"
 
 log "$STEP_PROVISION" "provisioning complete (dialect $DIALECT)"

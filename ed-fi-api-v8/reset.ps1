@@ -16,7 +16,8 @@
     every file under .runtime/ except .runtime/.gitkeep: the bootstrap credentials and any
     provisioned integration credentials become invalid. Keeps .env and the TLS certificate
     (ssl/server.crt, ssl/server.key): only data, not configuration, is destroyed. This is also the
-    way to switch DATABASE_ENGINE.
+    way to switch DATABASE_ENGINE. If .env is missing, the settings in .env.example are used, and the
+    next start creates a new .env.
 
     The project is the one Compose resolves from .env and session variables (KIT_PROJECT_NAME,
     COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
@@ -34,11 +35,12 @@
         agree: PUBLIC_ORIGIN carries HTTPS_PORT's port (none, or :443, for 443);
       - HTTPS_PORT, HTTP_PORT and the database port (POSTGRES_PORT or MSSQL_PORT) must not be the
         same port on the same address;
-      - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
-        MSSQL_SA_PASSWORD must be set, the password usable (plain ASCII) and within SQL Server's
-        rules, and MSSQL_DB_NAME 1-123 letters, digits or underscores and not a name SQL Server
-        reserves; no .env value may have a '$' that should be written '$$'; and with input
-        redirected (no one to ask about the SQL Server license), -AcceptSqlServerEula is needed.
+      - on SQL Server (DATABASE_ENGINE=mssql), Docker must run on an amd64 host;
+        MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and MSSQL_SA_PASSWORD must be set,
+        the password usable (plain ASCII) and within SQL Server's rules, and MSSQL_DB_NAME
+        1-123 letters, digits or underscores and not a name SQL Server reserves; no .env value
+        may have a '$' that should be written '$$'; and with input redirected (no one to ask about
+        the SQL Server license), -AcceptSqlServerEula is needed.
     Without -Start, none of that applies.
 
 .PARAMETER Force
@@ -89,9 +91,20 @@ if ($AcceptSqlServerEula -and -not $Start) {
 
 Assert-KitDockerRunning
 Assert-KitComposeAvailable
-# Compose needs every .env variable even to tear down, so create a missing .env (e.g. one just deleted
-# to upgrade from beta1) before `down`.
-Initialize-KitEnvFile
+# Compose needs every .env variable even to tear down. A missing .env (e.g. one just deleted to upgrade from
+# beta1) isn't created here: Initialize-KitEnvFile refuses to while the volumes this script deletes exist.
+# Instead .env.example stands in for it, as in Get-KitComposeModel (Compose honors --env-file only when
+# ./.env is missing), and the next start creates .env.
+$envArgs = @()
+$kept = 'Kept: .env and the TLS certificate (ssl/server.crt, ssl/server.key).'
+if (Test-Path -LiteralPath (Join-Path $KitDir '.env')) {
+    Initialize-KitEnvFile
+}
+else {
+    $envArgs = @('--env-file', '.env.example')
+    $kept = 'Kept: the TLS certificate (ssl/server.crt, ssl/server.key).'
+    Write-KitLog 'No .env found: resetting with the settings in .env.example. ./start.ps1 creates a new .env.'
+}
 
 # With -Start, a DATABASE_ENGINE set but empty in this session makes Compose resolve postgresql
 # whatever .env says, and the start.ps1 run below refuses it: so refuse it here, with start's own
@@ -142,7 +155,7 @@ if (-not $Force) {
         'bootstrap credentials and any provisioned integration credentials in ' +
         '.runtime/credentials/ become invalid')
     Write-KitLog ''
-    Write-KitLog '.env and the TLS certificate (ssl/server.crt, ssl/server.key) are kept.'
+    Write-KitLog $kept
     Write-KitLog ''
     Write-KitLog ("Runs: docker compose -p $project down -v --remove-orphans, then docker volume rm " +
         'for any database or pgAdmin volume of that project still left.')
@@ -153,7 +166,7 @@ if (-not $Force) {
     }
 }
 
-Invoke-KitCompose -p $project down -v --remove-orphans
+Invoke-KitCompose @envArgs -p $project down -v --remove-orphans
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
@@ -167,7 +180,7 @@ if (Test-Path -LiteralPath $runtimeDir) {
 }
 
 Write-KitLog ''
-Write-KitLog 'Reset complete. .env and the TLS certificate were kept.'
+Write-KitLog "Reset complete. $kept"
 
 if ($Start) {
     Write-KitLog ''

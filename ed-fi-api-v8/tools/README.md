@@ -108,8 +108,11 @@ The feed also carries BulkLoadClient `7.3.20185` (newer). It is not used, becaus
   api-schema-tools ddl provision \
     --schema /apischema/ApiSchema.json \
     --connection-string "Host=db;Port=5432;Database=${POSTGRES_DB_NAME};Username=postgres;Password=${POSTGRES_PASSWORD}" \
-    --dialect pgsql --create-database
+    --dialect pgsql --create-database --timeout 1800
   ```
+
+  `--timeout` limits each SQL command. The kit raises it because on SQL Server one batch creates nearly
+  every table, constraint and index, which could take more than 300 seconds on a slow host.
 
   On SQL Server the kit runs the same command with `--dialect mssql` and this connection string:
 

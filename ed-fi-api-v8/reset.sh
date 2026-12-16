@@ -26,7 +26,8 @@ DESTRUCTIVE. Removes every persisted volume of the kit's Compose project -- the 
 engine (PostgreSQL's and SQL Server's), the ApiSchema volume, the Data Standard download cache, and
 pgAdmin's data -- and every file under .runtime/ except .runtime/.gitkeep: the bootstrap credentials
 and any provisioned integration credentials become invalid. .env and the TLS certificate
-(ssl/server.crt, ssl/server.key) are kept. This is also the way to switch DATABASE_ENGINE.
+(ssl/server.crt, ssl/server.key) are kept. This is also the way to switch DATABASE_ENGINE. If .env is
+missing, the settings in .env.example are used, and the next start creates a new .env.
 
 The project is the one Compose resolves from .env and exported variables (KIT_PROJECT_NAME,
 COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
@@ -51,11 +52,12 @@ anything is deleted if one fails:
     agree: PUBLIC_ORIGIN carries HTTPS_PORT's port (none, or :443, for 443);
   - HTTPS_PORT, HTTP_PORT and the database port (POSTGRES_PORT or MSSQL_PORT) must not be the same
     port on the same address;
-  - on SQL Server (DATABASE_ENGINE=mssql), MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and
-    MSSQL_SA_PASSWORD must be set, the password usable (plain ASCII) and within SQL Server's rules,
-    and MSSQL_DB_NAME 1-123 letters, digits or underscores and not a name SQL Server reserves; no
-    .env value may have a '$' that should be written '$$'; and with no terminal attached to ask
-    about the SQL Server license, --accept-sql-server-eula is needed.
+  - on SQL Server (DATABASE_ENGINE=mssql), Docker must run on an amd64 host;
+    MSSQL_BASE_IMAGE, SQLCMD_VERSION, SQLCMD_SHA256 and MSSQL_SA_PASSWORD must be set,
+    the password usable (plain ASCII) and within SQL Server's rules, and MSSQL_DB_NAME 1-123
+    letters, digits or underscores and not a name SQL Server reserves; no .env value may have
+    a '$' that should be written '$$'; and with no terminal attached to ask about the SQL
+    Server license, --accept-sql-server-eula is needed.
 Without --start, none of that applies.
 EOF
 }
@@ -86,9 +88,19 @@ fi
 
 kit_require_docker
 kit_require_compose
-# Compose needs every .env variable even to tear down, so create a missing .env (e.g. one just deleted
-# to upgrade from beta1) before `down`.
-kit_ensure_env
+# Compose needs every .env variable even to tear down. A missing .env (e.g. one just deleted to upgrade from
+# beta1) isn't created here: kit_ensure_env refuses to while the volumes this script deletes exist. Instead
+# .env.example stands in for it, as in kit_compose_model (Compose honors --env-file only when ./.env is
+# missing), and the next start creates .env.
+env_args=()
+kept="Kept: .env and the TLS certificate (ssl/server.crt, ssl/server.key)."
+if [ -f "$KIT_DIR/.env" ]; then
+    kit_ensure_env
+else
+    env_args=(--env-file .env.example)
+    kept="Kept: the TLS certificate (ssl/server.crt, ssl/server.key)."
+    kit_log "No .env found: resetting with the settings in .env.example. ./start.sh creates a new .env."
+fi
 
 # With --start, an exported but empty DATABASE_ENGINE makes Compose resolve postgresql whatever .env
 # says, and the ./start.sh run below refuses it: so refuse it here, with start's own check, before
@@ -137,7 +149,7 @@ This permanently deletes, for Compose project '$project':
   - every file under $KIT_DIR/.runtime/ except .gitkeep -- the bootstrap credentials and any
     provisioned integration credentials in .runtime/credentials/ become invalid
 
-.env and the TLS certificate (ssl/server.crt, ssl/server.key) are kept.
+$kept
 
 Runs: docker compose -p $project down -v --remove-orphans, then docker volume rm for any database
 or pgAdmin volume of that project still left.
@@ -150,7 +162,7 @@ EOF
     fi
 fi
 
-kit_compose_quiet -p "$project" down -v --remove-orphans
+kit_compose_quiet ${env_args[@]+"${env_args[@]}"} -p "$project" down -v --remove-orphans
 # `down -v` removes only volumes a selected service mounts, so the other engine's are removed here.
 kit_remove_engine_volumes "$project"
 
@@ -159,7 +171,7 @@ if [ -d "$KIT_DIR/.runtime" ]; then
 fi
 
 kit_log ""
-kit_log "Reset complete. .env and the TLS certificate were kept."
+kit_log "Reset complete. $kept"
 
 if [ "$start_after" = true ]; then
     kit_log ""
