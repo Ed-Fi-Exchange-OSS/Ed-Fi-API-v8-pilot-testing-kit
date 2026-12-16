@@ -311,6 +311,10 @@ scripts use a local tools image that has a new name in this version. Until it is
 `new-credential` and `smoke-test` stop with `has not been built yet: run start first`, and `bootstrap`
 fails with Docker's `No such image`. (To build only that image: `docker compose build init-identity`.)
 
+This version needs Docker Compose 2.22 or later, on PostgreSQL too; earlier versions of the kit accepted
+2.20. Check `docker compose version` before you pull, and update Docker Desktop or the Compose plugin
+if yours is older. Until you do, every script stops with `is too old`, including `stop` and `reset`.
+
 Two things need a reset, which deletes all of the kit's data:
 
 - **School years through 2050.** Kits set up before this version seeded school years only through

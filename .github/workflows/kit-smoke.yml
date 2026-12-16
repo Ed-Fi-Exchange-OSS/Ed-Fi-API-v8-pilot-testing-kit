@@ -87,7 +87,10 @@ jobs:
       matrix:
         database_engine: [postgresql, mssql]
         include:
+          - database_engine: postgresql
+            other_engine: mssql
           - database_engine: mssql
+            other_engine: postgresql
             accept_eula: --accept-sql-server-eula
     # Budget: the README measures a clean minimal `up` in roughly a minute of load time,
     # but a CI runner also pays for every image pull and the tools image's from-scratch build
@@ -145,6 +148,28 @@ jobs:
           bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
           "$RUNNER_TEMP/containers.txt"
 
+      # One engine can't use the other's database, so start must refuse to switch, changing nothing. It refuses
+      # before it asks about the SQL Server license, so no acceptance is passed.
+      - name: Check that start refuses to switch to ${{ matrix.other_engine }}
+        run: >
+          bash .github/scripts/assert-engine-switch-refused.sh ed-fi-api-v8
+          ./start.sh --database-engine ${{ matrix.other_engine }}
+
+      - name: Check that the refused start replaced no container
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      # stop, and the teardown's reset, run as they do for a participant who has already selected the other
+      # engine: they must also cover what only the running engine uses (pgAdmin, the database volume).
+      - name: Stop the stack with ${{ matrix.other_engine }} selected
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
+        run: ./ed-fi-api-v8/stop.sh
+
+      - name: Check that stop left nothing running
+        run: bash .github/scripts/assert-stack-down.sh stopped ed-fi-api-v8
+
       # From here on, run regardless of whether the steps above succeeded, so a failure is
       # debuggable from the Actions UI without re-running anything.
       - name: Collect docker compose logs
@@ -163,9 +188,14 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Tear down the stack
+      - name: Tear down the stack with ${{ matrix.other_engine }} selected
         if: always()
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
         run: ./ed-fi-api-v8/reset.sh --force
+
+      - name: Check that reset left no container or volume
+        run: bash .github/scripts/assert-stack-down.sh removed ed-fi-api-v8
 
   kit-smoke-minimal-pwsh:
     name: Kit smoke test (minimal template, PowerShell, ${{ matrix.database_engine }})
@@ -178,7 +208,10 @@ jobs:
       matrix:
         database_engine: [postgresql, mssql]
         include:
+          - database_engine: postgresql
+            other_engine: mssql
           - database_engine: mssql
+            other_engine: postgresql
             accept_eula: -AcceptSqlServerEula
     # Same budget as the Bash minimal job; this one drives the stack through the .ps1 scripts so
     # PowerShell-only regressions fail CI instead of relying on manual QA.
@@ -248,6 +281,31 @@ jobs:
           bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
           "$RUNNER_TEMP/containers.txt"
 
+      # One engine can't use the other's database, so start must refuse to switch, changing nothing. It refuses
+      # before it asks about the SQL Server license, so no acceptance is passed.
+      - name: Check that start refuses to switch to ${{ matrix.other_engine }}
+        shell: bash
+        run: >
+          bash .github/scripts/assert-engine-switch-refused.sh ed-fi-api-v8
+          pwsh -NoProfile -File ./start.ps1 -DatabaseEngine ${{ matrix.other_engine }}
+
+      - name: Check that the refused start replaced no container
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      # stop, and the teardown's reset, run as they do for a participant who has already selected the other
+      # engine: they must also cover what only the running engine uses (pgAdmin, the database volume).
+      - name: Stop the stack with ${{ matrix.other_engine }} selected
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
+        run: ./ed-fi-api-v8/stop.ps1
+
+      - name: Check that stop left nothing running
+        shell: bash
+        run: bash .github/scripts/assert-stack-down.sh stopped ed-fi-api-v8
+
       # From here on, run regardless of whether the steps above succeeded.
       - name: Collect docker compose logs
         if: always()
@@ -265,9 +323,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Tear down the stack
+      - name: Tear down the stack with ${{ matrix.other_engine }} selected
         if: always()
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
         run: ./ed-fi-api-v8/reset.ps1 -Force
+
+      - name: Check that reset left no container or volume
+        shell: bash
+        run: bash .github/scripts/assert-stack-down.sh removed ed-fi-api-v8
 
   kit-smoke-populated:
     name: Kit smoke test (populated template, ${{ matrix.database_engine }})
