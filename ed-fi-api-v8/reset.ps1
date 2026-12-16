@@ -26,7 +26,8 @@
     The project is the one Compose resolves from .env and session variables (KIT_PROJECT_NAME,
     COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
     docker volume rm for any database or pgAdmin volume of that project still left (the other
-    engine's).
+    engine's). If the name uses a variable that isn't set, reset changes nothing, even with -Force:
+    without that part, it can be the name of another copy of the kit.
 
     Without -Force, this prompts for confirmation and shows exactly what will be removed. Answering
     anything other than "yes" -- or running without -Force with no terminal attached to ask --
@@ -142,6 +143,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $KitDir '.env'))) {
             "not for '$project'. Run reset without -Start, then create .env from .env.example with " +
             "KIT_PROJECT_NAME=$project, and start. Nothing was changed.")
     }
+}
+else {
+    Assert-KitProjectResolved -Model $model
 }
 
 # With -Start, what start would refuse on configuration alone is refused here, before anything is

@@ -46,7 +46,7 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           hashtable H) into an object with Project, Engine, Template,
                                           DbPort, DbImage, HttpsPort, HttpPort, NginxAddress,
                                           PublicOrigin, MssqlBaseImageSet, SqlcmdPinsSet,
-                                          UnsetReference,
+                                          UnsetReference, ProjectUnresolved,
                                           MssqlDbName, MssqlSaPasswordSet, MssqlSaPasswordOk and
                                           MssqlSaPasswordStrong; fatal on an invalid field, or if
                                           Compose can't read the configuration (without Compose's own
@@ -56,6 +56,8 @@ Public API (everything else here is a private helper, prefixed with an underscor
     Assert-KitSessionOption -Engine E -Template T
                                           fatal on an exported empty DATABASE_ENGINE, or an option
                                           whose variable is exported with a different value
+    Assert-KitProjectResolved -Model M   fatal if the project name uses a variable that isn't set, so it
+                                          may be another kit's
     Assert-KitEngineVolume -Project P -Engine E [-StartHint S]
                                           fatal if P holds the other engine's database volume
     Assert-KitSqlServerRequired -Model M fatal if Docker doesn't run on an amd64 host, or if M's
@@ -93,8 +95,8 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           addresses
     Assert-KitPortsFree -Model M         error if HTTPS_PORT, HTTP_PORT, or the database port
                                           (POSTGRES_PORT or MSSQL_PORT) already accepts connections
-                                          (unless the kit's own nginx/db is running); names the .env
-                                          variables to change
+                                          (unless the kit's own nginx or db holds that port); names the
+                                          .env variables to change
     Initialize-KitCertificates           generate ssl/server.{crt,key} if either is missing
     Initialize-KitDirectories            create .runtime/ and ${LOG_DIR:-./logs}/nginx
     Get-KitComposeFailures [-UpOutput L] one object (Service, Reason) per failing service: those
@@ -516,9 +518,11 @@ $script:KitSqlServerLicenseEntry = 'SQL Server 2025 Developer, Express, Evaluati
 # absence) in a finally. Internal plumbing for the per-call values of the model reads and `up`.
 function Invoke-KitWithEnvironment {
     param([hashtable] $Values = @{}, [Parameter(Mandatory)][scriptblock] $ScriptBlock)
-    $saved = @{}
+    # Not @{}, which ignores letter case: on Linux and macOS, x and X are two variables. All are saved before
+    # any is set, because on Windows they are one.
+    $saved = [hashtable]::new([StringComparer]::Ordinal)
+    foreach ($name in $Values.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
     foreach ($name in $Values.Keys) {
-        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
         if ($null -eq $Values[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
         else { [Environment]::SetEnvironmentVariable($name, [string]$Values[$name]) }
     }
@@ -625,6 +629,37 @@ function Stop-KitComposeConfigError {
         "and don't share its output.")
 }
 
+# Test-KitProjectUnresolved -Project P -Lines L [-Values H] -- true if the project name P that Compose
+# resolved with the per-call values H depends on a variable that isn't set. Compose's warnings, in the stderr
+# lines L, name the variable but not the setting that uses it, and the kit doesn't parse .env itself. So this
+# reads the configuration again with each of those variables set to 0, which is valid in a name and in a port,
+# and compares the project. If that can't be told, it is true too: reset must not delete on a guess. The names
+# can be part of a password (NFR-SEC-3), so they are never printed or passed as a program's argument.
+# _kit_project_unresolved in lib.sh does the same.
+function Test-KitProjectUnresolved {
+    param([string] $Project, [string[]] $Lines = @(), [hashtable] $Values = @{})
+    $ErrorActionPreference = 'Continue'
+    $probe = [hashtable]::new([StringComparer]::Ordinal) # case-sensitive; see Invoke-KitWithEnvironment
+    foreach ($name in $Values.Keys) { $probe[$name] = $Values[$name] }
+    $found = $false
+    foreach ($line in @($Lines | ForEach-Object { "$_" -split '\r?\n' })) {
+        if ($line -cmatch '"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\.') {
+            $probe[$Matches[1]] = '0'
+            $found = $true
+        }
+    }
+    if (-not $found) { return $true }
+    $envArgs = @()
+    if (-not (Test-Path -LiteralPath (Get-KitEnvFile))) { $envArgs = @('--env-file', '.env.example') }
+    $json = Invoke-KitWithEnvironment -Values $probe -ScriptBlock {
+        Get-KitComposeOutput @envArgs config --format json
+    }
+    if ($LASTEXITCODE -ne 0) { return $true }
+    try { $map = (@($json) -join "`n") | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
+    catch { return $true }
+    return (Get-KitMapValue $map @('name')) -cne $Project
+}
+
 # Get-KitComposeModel [-Values H] -- reads Compose's resolved model, from $KitDir, in this process's
 # environment plus the per-call values in hashtable H (which outrank .env, even inside .env
 # interpolation; a $null value removes that variable for this read only), and returns an object
@@ -646,6 +681,8 @@ function Stop-KitComposeConfigError {
 #                        pins of a SQL Server tools build) are both non-empty
 #   UnsetReference       Compose warned that a '$NAME' it read isn't set, so it dropped that part of a
 #                        value. The warning's text is never kept: the name can be part of a password
+#   ProjectUnresolved    the project name depends on such a variable, or that can't be told
+#                        (Test-KitProjectUnresolved)
 #   MssqlDbName          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   MssqlSaPasswordSet   db's MSSQL_SA_PASSWORD is non-empty
 #   MssqlSaPasswordOk    db's MSSQL_SA_PASSWORD has only characters the kit accepts
@@ -688,6 +725,8 @@ function Get-KitComposeModel {
     $unsetReference = @($errors | Where-Object {
             $_ -cmatch 'variable is not set\. Defaulting to a blank string'
         }).Count -gt 0
+    $projectUnresolved = $unsetReference -and
+        (Test-KitProjectUnresolved -Project (Get-KitMapValue $model @('name')) -Lines $errors -Values $Values)
     $errors = $null
 
     $saPassword = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_SA_PASSWORD')
@@ -711,6 +750,7 @@ function Get-KitComposeModel {
         MssqlBaseImageSet  = [bool](Get-KitMapValue $model @('services', 'db', 'build', 'args', 'MSSQL_BASE_IMAGE'))
         SqlcmdPinsSet      = $sqlcmdPinsSet
         UnsetReference     = $unsetReference
+        ProjectUnresolved  = $projectUnresolved
         MssqlDbName        = Get-KitMapValue $model @('services', 'db', 'environment', 'MSSQL_DB_NAME')
         MssqlSaPasswordSet = [bool]$saPassword
         MssqlSaPasswordOk  = Test-KitMssqlPasswordUsable -Value $saPassword
@@ -758,6 +798,18 @@ function Assert-KitSessionOption {
         Stop-KitWithError ("-Template $Template conflicts with DATABASE_TEMPLATE='$sessionTemplate' set " +
             'in this session, which later commands would use. Remove it or make them match.')
     }
+}
+
+# Assert-KitProjectResolved -Model M -- with KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX not set, Compose
+# resolves edfi-pilot, which can be another copy of the kit on this host. reset always calls this, before it
+# deletes anything. start calls it on SQL Server only: a PostgreSQL .env like that has always started, and
+# must keep working. kit_check_project_resolved in lib.sh does the same.
+function Assert-KitProjectResolved {
+    param([Parameter(Mandatory)] $Model)
+    if (-not $Model.ProjectUnresolved) { return }
+    Stop-KitWithError ("KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) uses a variable that isn't set, so " +
+        "Compose resolved project '$($Model.Project)', which may belong to another copy of the kit. Write " +
+        'the full name in .env, or set that variable, and run again. Nothing was changed.')
 }
 
 # Stop-KitVolumeListError -Project P [-Volume V] -- fatal: `docker volume ls` failed for P. An empty
@@ -1243,14 +1295,35 @@ function Test-KitPortInUse {
     }
 }
 
+# Get-KitHeldPort -Project P -- the host ports that P's running nginx and db containers publish, each as
+# "address port". If Docker can't list them, that is fatal: read as "none", it would report the kit's own
+# ports as taken. _kit_held_ports in lib.sh does the same.
+function Get-KitHeldPort {
+    param([Parameter(Mandatory)][string] $Project)
+    $format = '{{range .NetworkSettings.Ports}}{{range .}}{{println .HostIp .HostPort}}{{end}}{{end}}'
+    foreach ($service in @('nginx', 'db')) {
+        $ids = @(& docker ps -q --filter "label=com.docker.compose.project=$Project" `
+                --filter "label=com.docker.compose.service=$service" 2>$null | Where-Object { $_ })
+        if ($LASTEXITCODE -eq 0 -and $ids.Count -gt 0) {
+            & docker inspect --format $format @ids 2>$null | Where-Object { $_ }
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Stop-KitWithError ('Could not read the ports of the running containers of Compose project ' +
+                "'$Project'. " + 'Check that Docker is running, then try again. Nothing was started.')
+        }
+    }
+}
+
 # Assert-KitPortsFree -- fail before `docker compose up` if a host port the kit publishes is taken,
 # instead of leaving the user with Compose's bind error after images have been pulled and built. A
-# port the kit's own running service holds is skipped, so re-running start against a running stack
-# still exits 0. Each port is probed at the address it is published on: NGINX's at BIND_ADDRESS
-# (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port at 127.0.0.1, where
-# compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
-# interface is not detected; Compose then reports it. A range (HTTP_PORT=8000-8010) isn't probed: Docker picks
-# a free port from it.
+# port the kit's own running nginx or db holds is skipped, so re-running start against a running stack
+# still exits 0. Either one's: Compose stops every container it replaces before it starts the new ones, so
+# the two can exchange ports. A changed port is probed even while its service runs, because Compose would
+# remove the working container before it found the new port taken. Each port is probed at the address it is
+# published on: NGINX's at BIND_ADDRESS (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port
+# at 127.0.0.1, where compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to
+# some other interface is not detected; Compose then reports it. A range (HTTP_PORT=8000-8010) isn't probed:
+# Docker picks a free port from it.
 #
 # The project, the ports and the NGINX address come from -Model (Get-KitComposeModel), as Compose
 # resolved them (session and interpolated values included), so what is probed is what `up` binds. The
@@ -1261,10 +1334,11 @@ function Assert-KitPortsFree {
     if ($nginxHost -in @('', '0.0.0.0', '::')) { $nginxHost = '127.0.0.1' }
     $dbVar = if ($Model.Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
     $checks = @(
-        @{ Name = 'HTTPS_PORT'; Port = "$($Model.HttpsPort)"; Service = 'nginx'; Address = $nginxHost },
-        @{ Name = 'HTTP_PORT'; Port = "$($Model.HttpPort)"; Service = 'nginx'; Address = $nginxHost },
-        @{ Name = $dbVar; Port = "$($Model.DbPort)"; Service = 'db'; Address = '127.0.0.1' }
+        @{ Name = 'HTTPS_PORT'; Port = "$($Model.HttpsPort)"; Address = $nginxHost },
+        @{ Name = 'HTTP_PORT'; Port = "$($Model.HttpPort)"; Address = $nginxHost },
+        @{ Name = $dbVar; Port = "$($Model.DbPort)"; Address = '127.0.0.1' }
     )
+    $held = @(Get-KitHeldPort -Project $Model.Project)
     $conflicts = @()
     foreach ($check in $checks) {
         $port = $check.Port
@@ -1272,7 +1346,9 @@ function Assert-KitPortsFree {
         if ($port -notmatch '^[0-9]+$') {
             Stop-KitWithError "$($check.Name) must be a port number; Compose resolved '$port'."
         }
-        if (Test-KitStackRunning -Service $check.Service -Project $Model.Project) { continue }
+        # Held on that address, or on all of them.
+        $ours = @($check.Address, '0.0.0.0', '::' | Where-Object { $held -ccontains "$_ $port" })
+        if ($ours.Count -gt 0) { continue }
         $portNumber = [int]$port
         if (Test-KitPortInUse -Address $check.Address -Port $portNumber) {
             $conflicts += "$($check.Name)=$port (on $($check.Address))"

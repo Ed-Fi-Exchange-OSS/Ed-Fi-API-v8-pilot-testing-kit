@@ -195,7 +195,8 @@ string concatenation. Credential files from `new-credential` carry the same two 
 
 It's scoped to the SEA (`educationOrganizationIds: [99]`), which -- as noted above -- is enough to
 reach the whole baseline hierarchy beneath it. Re-running `start` or `./bootstrap.sh` reuses this
-credential if it still authenticates, and only recreates it (rotating the secret) if the file is
+credential if it still authenticates (updating only the three URLs in the file if `PUBLIC_ORIGIN` or
+`DMS_PATH_BASE` changed), and only recreates it (rotating the secret) if the file is
 missing, invalid, or the CS application behind it no longer exists.
 
 ### Rotating or removing it

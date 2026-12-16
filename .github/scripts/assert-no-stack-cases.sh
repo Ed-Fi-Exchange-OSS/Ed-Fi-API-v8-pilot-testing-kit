@@ -10,13 +10,17 @@
 #   - reset works without a .env, as that guide has participants do, and deletes both engines' volumes, but
 #     never those of another copy of the kit on the same host, which it can't always tell apart by name, or
 #     of another Compose file run from the kit folder;
+#   - reset deletes nothing when the project name in .env uses a variable that isn't set, because without that
+#     part it can be another copy's name. start refuses too, on SQL Server only;
+#   - start checks a changed port even while the service that uses it is running;
 #   - a port range, which start accepts, doesn't make it fail after reset --start has deleted the data;
 #   - SQL Server is refused on a host that isn't amd64, by reset --start before it deletes anything;
 #   - when start stops before it has saved its engine and template options, its last line is the command to
 #     repeat, and repeating it after the fix starts that engine and template.
 #
 # Starts no stack: the databases are empty volumes with the labels Compose would give them, each kit's
-# containers are one that Compose creates but never starts, and stubs of `docker` answer for another
+# containers are one that Compose creates but never starts (in one case a small container that only sleeps
+# stands in for a running database), and stubs of `docker` answer for another
 # architecture and for `docker compose up`. Everything runs in temporary copies of the kit, whose .env.example
 # names Compose projects of their own, so a .env or a stack of the checkout is never touched.
 #
@@ -27,7 +31,7 @@ set -euo pipefail
 kit_dir=${1:?usage: assert-no-stack-cases.sh <kit-dir>}
 real_docker=$(command -v docker)
 unset DATABASE_ENGINE DATABASE_TEMPLATE COMPOSE_PROJECT_NAME KIT_PROJECT_NAME
-unset HTTPS_PORT HTTP_PORT PUBLIC_ORIGIN MSSQL_PORT
+unset HTTPS_PORT HTTP_PORT PUBLIC_ORIGIN MSSQL_PORT PILOT_SUFFIX pilot_suffix
 
 # The default project, in .env.example, and the one of a second copy of the kit that was given its own name.
 default="kit-no-stack-$$"
@@ -67,6 +71,15 @@ cat >"$scratch/one-container.yml" <<'YAML'
 services:
   one:
     image: bash:3.2@sha256:c96e207d53f6a1cd1758e53319fb534940b0715547f0db50b498e36db743015a
+YAML
+
+cat >"$scratch/running-db.yml" <<'YAML'
+services:
+  db:
+    image: bash:3.2@sha256:c96e207d53f6a1cd1758e53319fb534940b0715547f0db50b498e36db743015a
+    command: sleep 600
+    init: true
+    ports: ["127.0.0.1:1435:1433"]
 YAML
 
 mkdir "$scratch/arm64"
@@ -136,15 +149,16 @@ expect_kept() {
 
 # expect_reset <project> <command> [argument ...] -- the command must succeed and leave nothing of <project>.
 expect_reset() {
-    local project="$1"
+    local project="$1" had_env=false
     shift
+    [ ! -e .env ] || had_env=true
     run "$@"
     if [ "$status" -ne 0 ]; then
         fail "reset failed (exit $status): $*"
         printf '%s\n' "$output"
     elif [ -n "$(containers "$project")$(volumes "$project")" ]; then
         fail "reset left containers or volumes of project $project."
-    elif [ -e .env ]; then
+    elif [ "$had_env" = false ] && [ -e .env ]; then
         fail "reset created a .env; that is start's to do."
     else
         echo "OK: reset deleted project $project"
@@ -166,6 +180,17 @@ expect_refusal() {
         echo "OK: refused with '$text'"
     else
         fail "expected a refusal with '$text' from: $*; got exit $status and:"
+        printf '%s\n' "$output"
+    fi
+}
+
+# expect_up <command> [argument ...] -- the command must succeed and reach `docker compose up`, a stub here.
+expect_up() {
+    PATH="$scratch/no-up:$PATH" run "$@"
+    if [ "$status" -eq 0 ] && grep -qF "reached docker compose up" <<<"$output"; then
+        echo "OK: start went on to docker compose up"
+    else
+        fail "expected to reach docker compose up from: $*; got exit $status and:"
         printf '%s\n' "$output"
     fi
 }
@@ -290,6 +315,48 @@ check_cases() {
     create_helper "$default"
     expect_refusal "its containers were started from $scratch/kit/helper.yml" "${reset[@]}"
     expect_container "$default"
+    remove_projects
+
+    echo "- the project name in .env uses a variable that isn't set"
+    local unset_name="uses a variable that isn't set"
+    create_volumes "$default"
+    create_volumes "$second"
+    # The password's variable differs from the name's only in letter case: neither may hide the other.
+    # shellcheck disable=SC2016  # Compose expands these
+    sed -e 's/^KIT_PROJECT_NAME=.*/&$PILOT_SUFFIX/' -e 's/^POSTGRES_PASSWORD=.*/&$pilot_suffix/' \
+        .env.example >.env
+    expect_refusal "$unset_name" "${reset[@]}"
+    ! grep -qi pilot_suffix <<<"$output" || fail "reset printed the variable's name."
+    PATH="$scratch/no-up:$PATH" expect_refusal "$unset_name" "${reset_start[@]}"
+    DATABASE_ENGINE=mssql expect_refusal "$unset_name" "${reset[@]}"
+    PATH="$scratch/no-up:$PATH" expect_refusal "$unset_name" "${start_mssql[@]}"
+    expect_kept "$default"
+    PILOT_SUFFIX=-second expect_reset "$second" "${reset[@]}"
+    expect_kept "$default"
+    KIT_PROJECT_NAME="$default" expect_reset "$default" "${reset[@]}"
+    expect_up "${start[@]}"
+
+    echo "- only a password in .env uses a variable that isn't set"
+    create_volumes "$default"
+    # shellcheck disable=SC2016  # Compose expands this
+    sed 's/^POSTGRES_PASSWORD=.*/&$pilot_suffix/' .env.example >.env
+    expect_reset "$default" "${reset[@]}"
+    rm -f .env
+
+    echo "- a port changed while the database is running"
+    docker compose -p "$default" -f "$scratch/running-db.yml" up -d >/dev/null 2>&1
+    expect_up "${run_line[@]}" "$start_options $accept"
+    hold_port 1436
+    MSSQL_PORT=1436 PATH="$scratch/no-up:$PATH" \
+        expect_refusal "already in use: MSSQL_PORT=1436" "${run_line[@]}" "$start_options $accept"
+    HTTP_PORT=1436 PATH="$scratch/no-up:$PATH" \
+        expect_refusal "already in use: HTTP_PORT=1436" "${run_line[@]}" "$start_options $accept"
+    release_port
+    # Compose can move a port from one of the kit's containers to the other.
+    HTTP_PORT=1435 MSSQL_PORT=1437 expect_up "${run_line[@]}" "$start_options $accept"
+    [ -n "$(docker ps -q --filter "label=com.docker.compose.project=$default")" ] ||
+        fail "start stopped the running database."
+    rm -f .env
     remove_projects
 
     echo "- port ranges"

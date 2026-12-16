@@ -43,6 +43,7 @@
 #                                     KIT_MODEL_HTTP_PORT, KIT_MODEL_NGINX_ADDRESS,
 #                                     KIT_MODEL_PUBLIC_ORIGIN, KIT_MODEL_MSSQL_BASE_IMAGE_SET,
 #                                     KIT_MODEL_SQLCMD_PINS_SET, KIT_MODEL_UNSET_REFERENCE,
+#                                     KIT_MODEL_PROJECT_UNRESOLVED,
 #                                     KIT_MODEL_MSSQL_DB_NAME,
 #                                     KIT_MODEL_MSSQL_SA_PASSWORD_SET, KIT_MODEL_MSSQL_SA_PASSWORD_OK
 #                                     and KIT_MODEL_MSSQL_SA_PASSWORD_STRONG; kit_die on an invalid
@@ -53,6 +54,8 @@
 #   kit_check_exported_options <engine-option> <template-option>
 #                                     kit_die on an exported empty DATABASE_ENGINE, or an option whose
 #                                     variable is exported with a different value
+#   kit_check_project_resolved       kit_die if the project name uses a variable that isn't set, so it may be
+#                                     another kit's
 #   kit_check_engine_volumes <project> <engine> [start-hint]
 #                                     kit_die if <project> holds the other engine's database volume
 #   kit_check_mssql_required         kit_die if Docker doesn't run on an amd64 host, or if the model's
@@ -89,8 +92,8 @@
 #                                     the database port are the same port on overlapping addresses
 #   kit_check_ports                  kit_die if HTTPS_PORT, HTTP_PORT, or the database port
 #                                     (POSTGRES_PORT or MSSQL_PORT) already accepts connections
-#                                     (unless the kit's own nginx/db is running); names the .env
-#                                     variables to change
+#                                     (unless the kit's own nginx or db holds that port); names the
+#                                     .env variables to change
 #   kit_ensure_certs                 generate ssl/server.{crt,key} if either is missing
 #   kit_ensure_dirs                  create .runtime/ and ${LOG_DIR:-./logs}/nginx
 #   kit_compose_failures [up-output-file]
@@ -627,6 +630,43 @@ _kit_compose_config_failed() {
         "output."
 }
 
+# _kit_compose_config [NAME=value | -NAME ...] -- `docker compose config` from KIT_DIR, with
+# kit_compose_model's per-call values. A subshell, so the caller's environment doesn't change.
+_kit_compose_config() (
+    env_args=()
+    [ -f "$(_kit_env_file)" ] || env_args=(--env-file .env.example)
+    cd "$KIT_DIR" || exit 1
+    for _kcm_arg in "$@"; do
+        case "$_kcm_arg" in
+            -*) unset "${_kcm_arg#-}" ;;
+            *)
+                # Bash can't assign some names, such as UID: those are exported with the value they have.
+                # shellcheck disable=SC2163  # exports the NAME=value argument, by design
+                export "$_kcm_arg" || export "${_kcm_arg%%=*}"
+                ;;
+        esac
+    done
+    docker compose ${env_args[@]+"${env_args[@]}"} config
+)
+
+# _kit_project_unresolved <project> <stderr> [NAME=value | -NAME ...] -- succeeds if the project name that
+# Compose resolved with these per-call values depends on a variable that isn't set. Compose's warnings, in
+# <stderr>, name the variable but not the setting that uses it, and the kit doesn't parse .env itself. So this
+# reads the configuration again with each of those variables set to 0, which is valid in a name and in a port,
+# and compares the project. If that can't be told, it succeeds too: reset must not delete on a guess. The
+# names can be part of a password (NFR-SEC-3), so they are never printed or passed as a program's argument.
+_kit_project_unresolved() {
+    local project="$1" err="$2" names name config
+    local -a values=()
+    shift 2
+    names=$(printf '%s\n' "$err" |
+        sed -nE 's/^.*"([A-Za-z_][A-Za-z0-9_]*)\\?" variable is not set\..*$/\1/p' | sort -u)
+    [ -n "$names" ] || return 0
+    for name in $names; do values+=("$name=0"); done
+    config=$(_kit_compose_config "$@" "${values[@]}" 2>/dev/null) || return 0
+    [ "$(_kit_model_field "$config" - 0 name)" != "$project" ]
+}
+
 # kit_compose_model [NAME=value | -NAME ...] -- reads Compose's resolved model, from KIT_DIR, in
 # this process's environment plus the given per-call values (which outrank .env, even inside .env
 # interpolation; -NAME removes NAME for this read only), and sets:
@@ -649,6 +689,8 @@ _kit_compose_config_failed() {
 #   KIT_MODEL_UNSET_REFERENCE        true/false: Compose warned that a '$NAME' it read isn't set, so it
 #                                    dropped that part of a value. The warning's text is never kept: the
 #                                    name can be part of a password
+#   KIT_MODEL_PROJECT_UNRESOLVED     true/false: the project name depends on such a variable, or that
+#                                    can't be told (_kit_project_unresolved)
 #   KIT_MODEL_MSSQL_DB_NAME          MSSQL_DB_NAME of the db service (empty on PostgreSQL)
 #   KIT_MODEL_MSSQL_SA_PASSWORD_SET  true/false: db's MSSQL_SA_PASSWORD is non-empty
 #   KIT_MODEL_MSSQL_SA_PASSWORD_OK   true/false: db's MSSQL_SA_PASSWORD has only characters the kit
@@ -664,25 +706,9 @@ _kit_compose_config_failed() {
 # shellcheck disable=SC2120  # per-call values are optional; most callers pass none
 kit_compose_model() {
     local model err rc errfile db_port_var sa_password
-    local -a env_args=()
-    [ -f "$(_kit_env_file)" ] || env_args=(--env-file .env.example)
     errfile=$(mktemp "${TMPDIR:-/tmp}/kit-model.XXXXXX")
     rc=0
-    # The case patterns below need their opening parentheses: inside $( ), Bash 3.2 (the version macOS
-    # ships) takes a pattern's lone ')' as the end of the substitution, and this whole file fails to parse.
-    model=$(
-        cd "$KIT_DIR" || exit 1
-        for _kcm_arg in "$@"; do
-            case "$_kcm_arg" in
-                (-*) unset "${_kcm_arg#-}" ;;
-                (*)
-                    # shellcheck disable=SC2163  # exports the NAME=value argument, by design
-                    export "$_kcm_arg"
-                    ;;
-            esac
-        done
-        docker compose ${env_args[@]+"${env_args[@]}"} config 2>"$errfile"
-    ) || rc=$?
+    model=$(_kit_compose_config "$@" 2>"$errfile") || rc=$?
     err=$(cat "$errfile")
     rm -f "$errfile"
     if [ "$rc" -ne 0 ] || [ -z "$model" ]; then
@@ -692,9 +718,14 @@ kit_compose_model() {
     case "$err" in
         *'variable is not set. Defaulting to a blank string'*) KIT_MODEL_UNSET_REFERENCE=true ;;
     esac
+    KIT_MODEL_PROJECT=$(_kit_model_field "$model" - 0 name)
+    KIT_MODEL_PROJECT_UNRESOLVED=false
+    if [ "$KIT_MODEL_UNSET_REFERENCE" = true ] &&
+        _kit_project_unresolved "$KIT_MODEL_PROJECT" "$err" "$@"; then
+        KIT_MODEL_PROJECT_UNRESOLVED=true
+    fi
     err=""
 
-    KIT_MODEL_PROJECT=$(_kit_model_field "$model" - 0 name)
     KIT_MODEL_ENGINE=$(_kit_model_field "$model" config 6 AppSettings__Datastore)
     KIT_MODEL_TEMPLATE=$(_kit_model_field "$model" init-template 6 DATABASE_TEMPLATE)
     KIT_MODEL_DB_PORT=$(_kit_model_field "$model" db 8 published)
@@ -762,6 +793,17 @@ kit_check_exported_options() {
         kit_die "--template $template_opt conflicts with DATABASE_TEMPLATE='$DATABASE_TEMPLATE'" \
             "exported in this shell, which later commands would use. Unset it or make them match."
     fi
+}
+
+# kit_check_project_resolved -- after kit_compose_model: with KIT_PROJECT_NAME=edfi-pilot$SUFFIX and SUFFIX
+# not set, Compose resolves edfi-pilot, which can be another copy of the kit on this host. reset always calls
+# this, before it deletes anything. start calls it on SQL Server only: a PostgreSQL .env like that has always
+# started, and must keep working. Assert-KitProjectResolved in lib.ps1 does the same.
+kit_check_project_resolved() {
+    [ "$KIT_MODEL_PROJECT_UNRESOLVED" = false ] ||
+        kit_die "KIT_PROJECT_NAME (or COMPOSE_PROJECT_NAME) uses a variable that isn't set, so Compose" \
+            "resolved project '$KIT_MODEL_PROJECT', which may belong to another copy of the kit. Write the" \
+            "full name in .env, or set that variable, and run again. Nothing was changed."
 }
 
 # _kit_volume_list_failed <project> [volume] -- kit_die: `docker volume ls` failed for <project>. An
@@ -1203,37 +1245,66 @@ _kit_port_in_use() {
     fi
 }
 
+# _kit_held_ports <project> -- sets KIT_HELD_PORTS to the host ports that <project>'s running nginx and db
+# containers publish, one "address port" per line. If Docker can't list them, that is fatal: read as "none",
+# it would report the kit's own ports as taken. Call it directly, never in $(...).
+_kit_held_ports() {
+    local service ids ports
+    KIT_HELD_PORTS=""
+    for service in nginx db; do
+        ids=$(docker ps -q --filter "label=com.docker.compose.project=$1" \
+            --filter "label=com.docker.compose.service=$service" 2>/dev/null) || _kit_held_ports_failed "$1"
+        [ -n "$ids" ] || continue
+        # shellcheck disable=SC2086  # one argument per container id
+        ports=$(docker inspect --format \
+            '{{range .NetworkSettings.Ports}}{{range .}}{{println .HostIp .HostPort}}{{end}}{{end}}' \
+            $ids 2>/dev/null) || _kit_held_ports_failed "$1"
+        KIT_HELD_PORTS="$KIT_HELD_PORTS$ports"$'\n'
+    done
+}
+
+_kit_held_ports_failed() {
+    kit_die "Could not read the ports of the running containers of Compose project '$1'. Check" \
+        "that Docker is running, then try again. Nothing was started."
+}
+
+# _kit_port_held <host> <port> -- succeeds if KIT_HELD_PORTS has the port on that address or on all of them.
+_kit_port_held() {
+    grep -qxF -e "$1 $2" -e "0.0.0.0 $2" -e ":: $2" <<<"$KIT_HELD_PORTS"
+}
+
 # kit_check_ports -- fail before `docker compose up` if a host port the kit publishes is taken,
 # instead of leaving the user with Compose's bind error after images have been pulled and built.
-# A port the kit's own running service holds is skipped, so re-running start against a running stack
-# still exits 0. Each port is probed at the address it is published on: NGINX's at BIND_ADDRESS
-# (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port at 127.0.0.1, where
-# compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
-# interface is not detected; Compose then reports it. A range (HTTP_PORT=8000-8010) isn't probed: Docker picks
-# a free port from it.
+# A port the kit's own running nginx or db holds is skipped, so re-running start against a running stack
+# still exits 0. Either one's: Compose stops every container it replaces before it starts the new ones, so
+# the two can exchange ports. A changed port is probed even while its service runs, because Compose would
+# remove the working container before it found the new port taken. Each port is probed at the address it is
+# published on: NGINX's at BIND_ADDRESS (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port
+# at 127.0.0.1, where compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to
+# some other interface is not detected; Compose then reports it. A range (HTTP_PORT=8000-8010) isn't probed:
+# Docker picks a free port from it.
 #
 # Call it after kit_compose_model: the project, the ports and the NGINX address are the ones Compose
 # resolved (exported and interpolated values included), so what is probed is what `up` binds. The
 # database port's variable is POSTGRES_PORT or MSSQL_PORT by engine.
 kit_check_ports() {
     local project="$KIT_MODEL_PROJECT" nginx_host="$KIT_MODEL_NGINX_ADDRESS" conflicts="" entry var
-    local rest port service host db_var=POSTGRES_PORT
+    local rest port host db_var=POSTGRES_PORT
     [ "$KIT_MODEL_ENGINE" = mssql ] && db_var=MSSQL_PORT
     case "$nginx_host" in 0.0.0.0 | "" | "::") nginx_host="127.0.0.1" ;; esac
-    # VAR:port:service:host -- the host last, since an IPv6 BIND_ADDRESS contains colons.
+    _kit_held_ports "$project"
+    # VAR:port:host -- the host last, since an IPv6 BIND_ADDRESS contains colons.
     for entry in \
-        "HTTPS_PORT:$KIT_MODEL_HTTPS_PORT:nginx:$nginx_host" \
-        "HTTP_PORT:$KIT_MODEL_HTTP_PORT:nginx:$nginx_host" \
-        "$db_var:$KIT_MODEL_DB_PORT:db:127.0.0.1"; do
+        "HTTPS_PORT:$KIT_MODEL_HTTPS_PORT:$nginx_host" \
+        "HTTP_PORT:$KIT_MODEL_HTTP_PORT:$nginx_host" \
+        "$db_var:$KIT_MODEL_DB_PORT:127.0.0.1"; do
         var="${entry%%:*}"
         rest="${entry#*:}"
         port="${rest%%:*}"
-        rest="${rest#*:}"
-        service="${rest%%:*}"
         host="${rest#*:}"
         [[ "$port" =~ ^[0-9]+-[0-9]+$ ]] && continue
         [[ "$port" =~ ^[0-9]+$ ]] || kit_die "$var must be a port number; Compose resolved '$port'."
-        kit_stack_running "$service" "$project" && continue
+        _kit_port_held "$host" "$port" && continue
         if _kit_port_in_use "$host" "$port"; then
             conflicts="$conflicts $var=$port (on $host)"
         fi

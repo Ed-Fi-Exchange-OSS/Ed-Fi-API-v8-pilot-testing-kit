@@ -36,6 +36,8 @@ the kit. If there is nothing to delete, it says so, changes nothing, and exits w
 The project is the one Compose resolves from .env and exported variables (KIT_PROJECT_NAME,
 COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
 docker volume rm for any database or pgAdmin volume of that project still left (the other engine's).
+If the name uses a variable that isn't set, reset changes nothing, even with --force: without that part,
+it can be the name of another copy of the kit.
 
 Options:
   --force   Skip the interactive confirmation (for scripts and CI).
@@ -129,6 +131,7 @@ fi
 # engine from the same model is the one the --start run of ./start.sh will resolve.
 if [ -f "$KIT_DIR/.env" ]; then
     kit_compose_model
+    kit_check_project_resolved
     project="$KIT_MODEL_PROJECT"
 else
     kit_find_project_without_env

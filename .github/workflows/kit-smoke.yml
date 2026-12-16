@@ -163,6 +163,9 @@ jobs:
           bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
           "$RUNNER_TEMP/containers.txt"
 
+      - name: Check that bootstrap updates the credential file's URLs
+        run: bash .github/scripts/assert-credential-urls.sh ed-fi-api-v8 ./bootstrap.sh
+
       # One engine can't use the other's database, so start must refuse to switch, changing nothing. It refuses
       # before it asks about the SQL Server license, so no acceptance is passed.
       - name: Check that start refuses to switch to ${{ matrix.other_engine }}
@@ -308,6 +311,10 @@ jobs:
         run: >
           bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
           "$RUNNER_TEMP/containers.txt"
+
+      - name: Check that bootstrap updates the credential file's URLs
+        shell: bash
+        run: bash .github/scripts/assert-credential-urls.sh ed-fi-api-v8 pwsh -NoProfile -File ./bootstrap.ps1
 
       # One engine can't use the other's database, so start must refuse to switch, changing nothing. It refuses
       # before it asks about the SQL Server license, so no acceptance is passed.

@@ -17,7 +17,8 @@
 #
 # Credential handling (FR-BOOT-4/5/6/7):
 #   - no application by this name exists                       -> create it, write the file
-#   - application exists, file exists and still authenticates  -> reuse both, change nothing
+#   - application exists, file exists and still authenticates  -> reuse both; if the kit's URLs changed,
+#     update only those in the file
 #   - application exists, file missing/invalid/no longer works -> delete the application(s) by
 #     this name, recreate, rewrite the file, and warn (the secret was rotated)
 # The secret is never logged; only a truncated prefix of the key is, and only when a new one is
@@ -101,7 +102,8 @@ ADMIN_TOKEN=$(cs_token "$STEP_TOKEN" PilotKitAdmin "$CONFIGURATION_SERVICE_ADMIN
 # ------------------------------------------------------------------------------------------------
 # Step b: the bootstrap vendor and application. See the file header for the reuse/rotate/create
 # decision. BOOT_KEY/BOOT_SECRET/BOOT_APPLICATION_ID are set by whichever branch runs; WRITE_FILE
-# records whether step c needs to (re)write bootstrap-credentials.json.
+# records what step c does with bootstrap-credentials.json: true writes it, urls updates only its three URLs,
+# false leaves it alone.
 # ------------------------------------------------------------------------------------------------
 
 ensure_bootstrap_credential() {
@@ -123,10 +125,12 @@ ensure_bootstrap_credential() {
         BOOT_APPLICATION_ID=$(jq -r '.applicationId // empty' "$CRED_FILE")
         [ -n "$BOOT_APPLICATION_ID" ] || BOOT_APPLICATION_ID=$(printf '%s\n' "$_ebc_existing_ids" | head -n1)
         WRITE_FILE=false
-        # A file written before dataApiBaseUrl existed is rewritten (same key and secret) to add it.
-        if [ -z "$(jq -r '.dataApiBaseUrl // empty' "$CRED_FILE" 2>/dev/null)" ]; then
-            WRITE_FILE=true
-            log "$STEP_CREDENTIAL" "$CRED_FILE has no dataApiBaseUrl; rewriting it with the same key and secret"
+        # The URLs change with PUBLIC_ORIGIN and DMS_PATH_BASE. An old file can also lack dataApiBaseUrl.
+        if ! jq -e --arg tokenUrl "$TOKEN_URL" --arg apiBaseUrl "$API_BASE_URL" \
+            --arg dataApiBaseUrl "$DATA_API_BASE_URL" \
+            '.tokenUrl == $tokenUrl and .apiBaseUrl == $apiBaseUrl and .dataApiBaseUrl == $dataApiBaseUrl' \
+            "$CRED_FILE" >/dev/null; then
+            WRITE_FILE=urls
         fi
         _ebc_key_preview=$(printf '%s' "$BOOT_KEY" | cut -c1-8)
         log "$STEP_CREDENTIAL" \
@@ -181,6 +185,9 @@ ensure_bootstrap_credential() {
         "(secret not logged)"
 }
 
+# The credential file's URLs, as participants reach the kit.
+TOKEN_URL="${PUBLIC_ORIGIN}/${DMS_PATH_BASE}/oauth/token"
+API_BASE_URL="${PUBLIC_ORIGIN}/${DMS_PATH_BASE}"
 # The credential file's dataApiBaseUrl comes from Discovery (urls.dataManagementApi), not built by
 # hand. Discovered before step b so a failure here can never strand a just-minted, unsaved secret.
 DATA_API_BASE_URL=$(dms_discover_data_api_url "$STEP_CREDFILE" "$DMS_BASE_URL" "$PUBLIC_ORIGIN")
@@ -188,7 +195,8 @@ DATA_API_BASE_URL=$(dms_discover_data_api_url "$STEP_CREDFILE" "$DMS_BASE_URL" "
 ensure_bootstrap_credential
 
 # ------------------------------------------------------------------------------------------------
-# Step c: write bootstrap-credentials.json, only when step b created or rotated the credential.
+# Step c: write bootstrap-credentials.json when step b created or rotated the credential, or update the URLs
+# in it when only those changed.
 #
 # Host permissions: this service runs as user "0:0" (root) because a bind-mounted .runtime/ that
 # didn't already exist on the host is created by the Docker daemon as root, which the tools image's
@@ -199,6 +207,31 @@ ensure_bootstrap_credential
 # chown is a no-op, which is the documented fallback.
 # ------------------------------------------------------------------------------------------------
 
+# replace_credentials_file <temp-file> <owner> -- moves the finished <temp-file>, in RUNTIME_DIR, over
+# bootstrap-credentials.json, so a reader never sees half a file.
+replace_credentials_file() {
+    chmod 600 "$1" || die "$STEP_CREDFILE" "could not chmod $1"
+    mv "$1" "$CRED_FILE" || die "$STEP_CREDFILE" "could not move $1 to $CRED_FILE"
+    chown "$2" "$CRED_FILE" || log "$STEP_CREDFILE" "WARNING: could not chown $CRED_FILE to $2"
+}
+
+# update_credentials_file_urls -- changes the three URLs and nothing else: the key, secret, createdAt and any
+# other field stay as they are. jq reads the secret from the file, so it is never an argument.
+update_credentials_file_urls() {
+    _ucf_owner=$(stat -c '%u:%g' "$RUNTIME_DIR") || die "$STEP_CREDFILE" "could not stat $RUNTIME_DIR"
+    _ucf_tmp=$(mktemp "$RUNTIME_DIR/.bootstrap-credentials.XXXXXX") \
+        || die "$STEP_CREDFILE" "could not create a temp file in $RUNTIME_DIR"
+    jq --arg tokenUrl "$TOKEN_URL" --arg apiBaseUrl "$API_BASE_URL" \
+        --arg dataApiBaseUrl "$DATA_API_BASE_URL" \
+        '.tokenUrl = $tokenUrl | .apiBaseUrl = $apiBaseUrl | .dataApiBaseUrl = $dataApiBaseUrl' \
+        "$CRED_FILE" >"$_ucf_tmp" || {
+        rm -f "$_ucf_tmp"
+        die "$STEP_CREDFILE" "could not update the URLs in $CRED_FILE"
+    }
+    replace_credentials_file "$_ucf_tmp" "$_ucf_owner"
+    log "$STEP_CREDFILE" "updated the URLs in $CRED_FILE to $API_BASE_URL (same key and secret)"
+}
+
 write_credentials_file() {
     _wcf_created_dir=false
     if [ ! -d "$RUNTIME_DIR" ]; then
@@ -208,8 +241,6 @@ write_credentials_file() {
     _wcf_owner=$(stat -c '%u:%g' "$RUNTIME_DIR") || die "$STEP_CREDFILE" "could not stat $RUNTIME_DIR"
 
     _wcf_created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    _wcf_token_url="${PUBLIC_ORIGIN}/${DMS_PATH_BASE}/oauth/token"
-    _wcf_api_base_url="${PUBLIC_ORIGIN}/${DMS_PATH_BASE}"
     _wcf_warning="ADMIN credential for local testing only. It can create, read, update, and delete \
 data anywhere in the hierarchy it is scoped to and is not representative of a production \
 integration client (FR-BOOT-7/8). Use a scoped credential from new-credential for \
@@ -226,8 +257,8 @@ integration testing; see bootstrap/README.md to rotate or remove this credential
         --arg applicationName "$APPLICATION_NAME" \
         --argjson applicationId "$BOOT_APPLICATION_ID" \
         --argjson seaId "$SEA_ID" \
-        --arg tokenUrl "$_wcf_token_url" \
-        --arg apiBaseUrl "$_wcf_api_base_url" \
+        --arg tokenUrl "$TOKEN_URL" \
+        --arg apiBaseUrl "$API_BASE_URL" \
         --arg dataApiBaseUrl "$DATA_API_BASE_URL" \
         --arg createdAt "$_wcf_created_at" \
         --arg warning "$_wcf_warning" \
@@ -237,10 +268,7 @@ integration testing; see bootstrap/README.md to rotate or remove this credential
           dataApiBaseUrl: $dataApiBaseUrl, createdAt: $createdAt, warning: $warning}' \
         >"$_wcf_tmp" || die "$STEP_CREDFILE" "could not write $_wcf_tmp"
 
-    chmod 600 "$_wcf_tmp" || die "$STEP_CREDFILE" "could not chmod $_wcf_tmp"
-    mv "$_wcf_tmp" "$CRED_FILE" || die "$STEP_CREDFILE" "could not move $_wcf_tmp to $CRED_FILE"
-    chown "$_wcf_owner" "$CRED_FILE" \
-        || log "$STEP_CREDFILE" "WARNING: could not chown $CRED_FILE to $_wcf_owner"
+    replace_credentials_file "$_wcf_tmp" "$_wcf_owner"
     if [ "$_wcf_created_dir" = true ]; then
         chown "$_wcf_owner" "$RUNTIME_DIR" \
             || log "$STEP_CREDFILE" "WARNING: could not chown $RUNTIME_DIR to $_wcf_owner"
@@ -248,11 +276,11 @@ integration testing; see bootstrap/README.md to rotate or remove this credential
     log "$STEP_CREDFILE" "wrote $CRED_FILE (mode 600, owner $_wcf_owner)"
 }
 
-if [ "$WRITE_FILE" = true ]; then
-    write_credentials_file
-else
-    log "$STEP_CREDFILE" "$CRED_FILE already current, leaving it as-is"
-fi
+case "$WRITE_FILE" in
+    true) write_credentials_file ;;
+    urls) update_credentials_file_urls ;;
+    *) log "$STEP_CREDFILE" "$CRED_FILE already current, leaving it as-is" ;;
+esac
 
 # ------------------------------------------------------------------------------------------------
 # Step d: an Ed-Fi API v8 token for the bootstrap credential (Basic auth).

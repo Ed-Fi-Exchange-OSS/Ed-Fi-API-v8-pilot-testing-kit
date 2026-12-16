@@ -31,7 +31,8 @@ Starts the Ed-Fi API v8 pilot kit:
   3. Reads the configuration the way Compose resolves it (.env plus exported variables), and stops,
      changing nothing, if the selected database engine doesn't match an existing database: switching
      between PostgreSQL and SQL Server needs ./reset.sh first.
-  4. On SQL Server: checks that Docker runs on an amd64 host, then MSSQL_BASE_IMAGE, SQLCMD_VERSION,
+  4. On SQL Server: stops if the project name uses a variable that isn't set. Then checks that Docker
+     runs on an amd64 host, then MSSQL_BASE_IMAGE, SQLCMD_VERSION,
      SQLCMD_SHA256, MSSQL_SA_PASSWORD and MSSQL_DB_NAME, and that no .env value has a
      '$' that should be written '$$'. Then asks you to accept the SQL Server license terms. It
      asks on every SQL Server start; the answer is never saved.
@@ -161,6 +162,9 @@ kit_ensure_env ${option_values[@]+"${option_values[@]}"}
 #    A switch of an initialized stack is sent to reset before anything is asked.
 kit_compose_model ${option_values[@]+"${option_values[@]}"}
 candidate_engine="$KIT_MODEL_ENGINE"
+if [ "$candidate_engine" = mssql ]; then
+    kit_check_project_resolved
+fi
 kit_check_engine_volumes "$KIT_MODEL_PROJECT" "$KIT_MODEL_ENGINE" "$start_hint"
 
 # 4. SQL Server: required values, then the license (DMS-1740 decision 11). The answer only decides

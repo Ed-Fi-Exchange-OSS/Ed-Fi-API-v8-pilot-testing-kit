@@ -17,9 +17,9 @@ and repeat your `start` command, with its options. No other host port is publish
 ports at `BIND_ADDRESS` (at `127.0.0.1` when that is `0.0.0.0`), and the database port at
 `127.0.0.1`. If something is already accepting connections on one, it stops without starting
 anything and names the variable(s) to change, with the address. It skips the check for a port the
-kit's own running `nginx` or `db` holds, so re-running `start` on a running stack still works. A
-listener bound only to some other address isn't seen; a conflict the check misses still surfaces as
-Compose's bind error.
+kit's own running `nginx` or `db` holds, so re-running `start` on a running stack still works. If you
+change a port while the kit is running, the new one is checked. A listener bound only to some other
+address isn't seen; a conflict the check misses still surfaces as Compose's bind error.
 
 `start` writes `--database-engine` and `--template` to `.env` only after all of its checks pass. If it stops
 before that, its last line is the command to repeat. A plain `start` would use the engine and template
@@ -34,6 +34,11 @@ credential files (token URL, `apiBaseUrl`, and `dataApiBaseUrl`), and the CORS o
 `PUBLIC_ORIGIN`. For example, with `HTTPS_PORT=8443` set `PUBLIC_ORIGIN=https://localhost:8443`; with
 the default `443`, leave the port off (or write `:443`). `start` stops with an error that names the
 exact value to set if the two disagree.
+
+If you change them on a kit that has already run, the next `start` updates the URLs in
+`.runtime/bootstrap-credentials.json` and keeps its key and secret. It doesn't change the files that
+`new-credential` wrote in `.runtime/credentials/`: edit `tokenUrl`, `apiBaseUrl` and `dataApiBaseUrl` in
+them, or create a new credential. Their keys and secrets still work.
 
 ## Certificate trust failures
 
@@ -220,6 +225,11 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh --force --start   # reset, then start again immediately
 ./reset.sh --force --start --accept-sql-server-eula   # the same on SQL Server, with no terminal
 ```
+
+Reset also changes nothing, even with `--force`, if `KIT_PROJECT_NAME` (or `COMPOSE_PROJECT_NAME`) uses a
+variable that isn't set. With `KIT_PROJECT_NAME=edfi-pilot$SUFFIX` and no `SUFFIX`, Compose resolves
+`edfi-pilot`, which can be another copy of the kit on the same host. Write the full name in `.env`, or set
+the variable, and run reset again.
 
 With `--start`, reset first makes some of start's checks on the configuration, and stops before
 deleting anything if one fails. It refuses a `DATABASE_ENGINE` that is exported (or, in PowerShell,
