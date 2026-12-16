@@ -83,12 +83,27 @@ The pin is a SQL Server 2025 cumulative update (CU) tag plus its digest, for exa
    docker buildx imagetools inspect mcr.microsoft.com/mssql/server:<tag>
    ```
 
-3. Set `MSSQL_BASE_IMAGE=mcr.microsoft.com/mssql/server:<tag>@sha256:<digest>` in `.env.example`
-   (for the kit) or in your own `.env`. The tag and digest must change together.
-4. Rebuild with `docker compose build db`, then run `./reset.sh --force` and
-   `./start.sh --database-engine mssql --accept-sql-server-eula` followed by `./smoke-test.sh`, on
-   both templates, before publishing the new pin to participants.
-5. If the SQL Server version changes (2025 to a later one), also change the license entry that `start`
+3. Set `MSSQL_BASE_IMAGE=mcr.microsoft.com/mssql/server:<tag>@sha256:<digest>` in `.env.example`.
+   The tag and digest must change together. (To try another image only on your own machine, set it in
+   your `.env` instead, and skip the next step.)
+4. Make your own checkout use the new pin. An existing `.env` keeps the old one, and `reset` keeps
+   `.env`. So run `./reset.sh --force`, then delete `.env`, after noting any settings you changed (for
+   example ports). The next `start` creates a new one from `.env.example`.
+5. Test both templates, each on clean volumes, before publishing the new pin to participants. A database
+   keeps the template it was first loaded with, so the reset before each start matters. `start` builds
+   the image:
+
+   ```shell
+   ./reset.sh --force
+   ./start.sh --database-engine mssql --template minimal --accept-sql-server-eula
+   docker compose config | grep MSSQL_BASE_IMAGE:
+   ./smoke-test.sh
+   ```
+
+   Then repeat all four with `--template populated`. Each time, check that `start` printed the template
+   you asked for (`Template in use:`), and that the third command shows the new tag and digest. Keep its
+   `grep`: the full output contains secrets.
+6. If the SQL Server version changes (2025 to a later one), also change the license entry that `start`
    names, in `scripts/lib.sh`, `scripts/lib.ps1`, `.env.example`, the kit's `README.md`, and this file.
 
 [sql-updates]: https://learn.microsoft.com/troubleshoot/sql/releases/download-and-install-latest-updates

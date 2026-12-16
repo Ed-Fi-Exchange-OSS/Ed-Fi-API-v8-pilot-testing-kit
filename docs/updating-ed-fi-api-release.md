@@ -105,8 +105,9 @@ release. When the pins change, the steps are always these, in this order:
 2. **Delete `.env`**, after noting any settings you changed (for example ports).
 3. **Start**, with the same `--database-engine` and `--template` options as before. It writes a fresh
    `.env` from the new `.env.example`, with newly generated secrets. If a port you had changed is
-   taken, start stops before running anything: set it in the new `.env` and start again. Other
-   settings you had changed can be set in `.env` afterwards, followed by another start.
+   taken, start stops before running anything: set it in the new `.env` and repeat the same command,
+   with its options. Other settings you had changed can be set in `.env` afterwards, followed by another
+   start.
 
 This is the only supported upgrade: pilot environments are disposable, and keeping data would need
 hand-edited pins, a database migration and re-seeding.
@@ -150,7 +151,8 @@ After the pull request merges, tag the release and point participants to
 
 ## Pins with their own schedule
 
-These don't follow Ed-Fi API releases. Bump them when they need it, with their own guide:
+These don't follow Ed-Fi API releases. Bump them when they need it, with their own guide. An existing
+`.env` keeps the old value of every one of them, so test a new pin with a fresh `.env`, as in step 5:
 
 | Pin | Guide |
 | --- | --- |

@@ -11,7 +11,7 @@ The kit binds `HTTP_PORT` (default `80`) and `HTTPS_PORT` (default `443`) on `BI
 (default `5435`) on PostgreSQL, or `MSSQL_PORT` (default `1435`) on SQL Server. If one of those is
 already in use on your host, Compose will fail to bring up `nginx` or `db`. Change the conflicting
 value(s) in `.env` before starting -- or before re-running `start` if you already have a `.env` --
-and start again. No other host port is published by this kit.
+and repeat your `start` command, with its options. No other host port is published by this kit.
 
 `start` checks these three ports before it runs Compose, each at the address it binds: the NGINX
 ports at `BIND_ADDRESS` (at `127.0.0.1` when that is `0.0.0.0`), and the database port at
@@ -20,6 +20,10 @@ anything and names the variable(s) to change, with the address. It skips the che
 kit's own running `nginx` or `db` holds, so re-running `start` on a running stack still works. A
 listener bound only to some other address isn't seen; a conflict the check misses still surfaces as
 Compose's bind error.
+
+`start` writes `--database-engine` and `--template` to `.env` only after all of its checks pass. If it stops
+before that, its last line is the command to repeat. A plain `start` would use the engine and template
+already in `.env`: in a new one, PostgreSQL and the minimal template.
 
 `start` also stops, naming both variables, if you gave two of these ports the same number on the same
 address. The database port shares an address with the NGINX ports when `BIND_ADDRESS` is `127.0.0.1` or
@@ -165,7 +169,7 @@ These apply only with `DATABASE_ENGINE=mssql`; see
   To keep your data instead, set `DATABASE_ENGINE` back in `.env` (or unset an exported one).
 - **`MSSQL_PORT` is in use.** The default is `1435`, not SQL Server's usual `1433`, so a SQL Server
   you already run is unlikely to collide. If something holds it anyway, set `MSSQL_PORT` to a free
-  port in `.env` and start again (see [Port conflicts](#port-conflicts)).
+  port in `.env` and repeat your `start` command, with its options (see [Port conflicts](#port-conflicts)).
 - **The database image doesn't build.** The build downloads `MSSQL_BASE_IMAGE` from
   `mcr.microsoft.com`; a network that blocks it fails the build with a pull error. To retry the
   build alone, run `docker compose build db` (with `DATABASE_ENGINE=mssql` in `.env`).
@@ -302,7 +306,7 @@ What happens when you pull a newer version of this kit into a folder where it al
   2. Delete `.env`, after noting any settings you changed (for example ports).
   3. Start, with the same `--database-engine` and `--template` options as before. It writes a fresh
      `.env` with new secrets. If a port you had changed is taken, start stops before running
-     anything: set it in the new `.env` and start again.
+     anything: set it in the new `.env` and repeat the same command, with its options.
 
 **This version** (the SQL Server option, still on Ed-Fi API 8.1.0) keeps the same images, so your
 `.env` and data keep working on PostgreSQL, and a running API needs no step. Before you use

@@ -106,66 +106,83 @@ $optionValues = @{}
 if ($DatabaseEngine) { $optionValues['DATABASE_ENGINE'] = $DatabaseEngine }
 if ($Template) { $optionValues['DATABASE_TEMPLATE'] = $Template }
 
-# 2. A fresh checkout gets its .env. Its guard against existing volumes reads the model with the
-#    options, so a SQL Server first start needs only SQL Server's settings. Then check that each
-#    option can be written, so nothing is asked before a write that would be refused.
-Initialize-KitEnvFile -Values $optionValues
-if ($DatabaseEngine) { Assert-KitEnvSettable -Name 'DATABASE_ENGINE' }
-if ($Template) { Assert-KitEnvSettable -Name 'DATABASE_TEMPLATE' }
+# The options reach .env only in step 6, so that a refused start never changes an existing .env. If anything
+# stops this script before then, a plain ./start.ps1 would use .env's engine and template instead (on a fresh
+# .env, PostgreSQL and minimal), so the last line printed is the command to repeat. `finally` runs on the
+# helpers' `exit` too.
+$startHint = './start.ps1'
+if ($DatabaseEngine) { $startHint += " -DatabaseEngine $DatabaseEngine" }
+if ($Template) { $startHint += " -Template $Template" }
+if ($AcceptSqlServerEula) { $startHint += ' -AcceptSqlServerEula' }
+$optionsPending = $optionValues.Count -gt 0
+try {
+    # 2. A fresh checkout gets its .env. Its guard against existing volumes reads the model with the
+    #    options, so a SQL Server first start needs only SQL Server's settings. Then check that each
+    #    option can be written, so nothing is asked before a write that would be refused.
+    Initialize-KitEnvFile -Values $optionValues
+    if ($DatabaseEngine) { Assert-KitEnvSettable -Name 'DATABASE_ENGINE' }
+    if ($Template) { Assert-KitEnvSettable -Name 'DATABASE_TEMPLATE' }
 
-$startHint = if ($DatabaseEngine) { "./start.ps1 -DatabaseEngine $DatabaseEngine" } else { './start.ps1' }
+    # 3. The candidate model (the options, nothing else added) says whether this is a SQL Server start.
+    #    A switch of an initialized stack is sent to reset before anything is asked.
+    $candidate = Get-KitComposeModel -Values $optionValues
+    Assert-KitEngineVolume -Project $candidate.Project -Engine $candidate.Engine -StartHint $startHint
 
-# 3. The candidate model (the options, nothing else added) says whether this is a SQL Server start.
-#    A switch of an initialized stack is sent to reset before anything is asked.
-$candidate = Get-KitComposeModel -Values $optionValues
-Assert-KitEngineVolume -Project $candidate.Project -Engine $candidate.Engine -StartHint $startHint
+    # 4. SQL Server: required values, then the license (DMS-1740 decision 11). The acceptance goes into
+    #    the launch values; it is set in this session only just before `up` (step 7).
+    $launchValues = $optionValues.Clone()
+    $accepted = $false
+    if ($candidate.Engine -ceq 'mssql') {
+        Assert-KitSqlServerRequired -Model $candidate
+        Confirm-KitSqlServerLicense -Accepted:$AcceptSqlServerEula
+        $accepted = $true
+        $launchValues['MSSQL_ACCEPT_EULA'] = 'Y'
+    }
 
-# 4. SQL Server: required values, then the license (DMS-1740 decision 11). The acceptance goes into
-#    the launch values; it is set in this session only just before `up` (step 7).
-$launchValues = $optionValues.Clone()
-$accepted = $false
-if ($candidate.Engine -ceq 'mssql') {
-    Assert-KitSqlServerRequired -Model $candidate
-    Confirm-KitSqlServerLicense -Accepted:$AcceptSqlServerEula
-    $accepted = $true
-    $launchValues['MSSQL_ACCEPT_EULA'] = 'Y'
-}
+    # 5. The launch model: exactly what `up` will resolve.
+    $launch = Get-KitComposeModel -Values $launchValues
+    if ($launch.Engine -cne $candidate.Engine) {
+        Stop-KitWithError ('The database engine depends on accepting the SQL Server license: Compose ' +
+            "resolves $($candidate.Engine) without it and $($launch.Engine) with it. Check DATABASE_ENGINE " +
+            'in .env (it should not use MSSQL_ACCEPT_EULA). Nothing was started.')
+    }
+    Assert-KitEngineVolume -Project $launch.Project -Engine $launch.Engine -StartHint $startHint
+    if ($launch.Engine -ceq 'mssql') {
+        Assert-KitSqlServerRequired -Model $launch
+    }
+    else {
+        Assert-KitDatabaseVolume -Model $launch
+    }
+    Assert-KitPublicOrigin -Model $launch
+    Assert-KitPortsDistinct -Model $launch
+    Assert-KitPortsFree -Model $launch
 
-# 5. The launch model: exactly what `up` will resolve.
-$launch = Get-KitComposeModel -Values $launchValues
-if ($launch.Engine -cne $candidate.Engine) {
-    Stop-KitWithError ('The database engine depends on accepting the SQL Server license: Compose ' +
-        "resolves $($candidate.Engine) without it and $($launch.Engine) with it. Check DATABASE_ENGINE " +
-        'in .env (it should not use MSSQL_ACCEPT_EULA). Nothing was started.')
+    # 6. Write the options, then re-read the model with no per-call values and without any
+    #    MSSQL_ACCEPT_EULA (even one an earlier start left in this session): what the other wrappers and
+    #    raw `docker compose` will resolve, in any shell, must be what `up` gets, so the license
+    #    acceptance can't change the project, engine or template.
+    if ($DatabaseEngine) {
+        $previous = Get-KitEnvValue -Name 'DATABASE_ENGINE' -Default 'postgresql'
+        Set-KitEnvValue -Name 'DATABASE_ENGINE' -Value $DatabaseEngine
+        if ($previous -cne $DatabaseEngine) {
+            Write-KitLog "DATABASE_ENGINE set to '$DatabaseEngine' in .env."
+        }
+    }
+    if ($Template) {
+        $previous = Get-KitEnvValue -Name 'DATABASE_TEMPLATE' -Default 'minimal'
+        Set-KitEnvValue -Name 'DATABASE_TEMPLATE' -Value $Template
+        if ($previous -cne $Template) {
+            Write-KitLog "DATABASE_TEMPLATE set to '$Template' in .env."
+            Write-KitLog 'This only affects a database that has not been initialized yet: if one already'
+            Write-KitLog 'exists with a different template, init-template will warn and skip instead of'
+            Write-KitLog "reloading. Run './reset.ps1 -Start' to switch templates on existing data."
+        }
+    }
+    $optionsPending = $false
 }
-Assert-KitEngineVolume -Project $launch.Project -Engine $launch.Engine -StartHint $startHint
-if ($launch.Engine -ceq 'mssql') {
-    Assert-KitSqlServerRequired -Model $launch
-}
-else {
-    Assert-KitDatabaseVolume -Model $launch
-}
-Assert-KitPublicOrigin -Model $launch
-Assert-KitPortsDistinct -Model $launch
-Assert-KitPortsFree -Model $launch
-
-# 6. Write the options, then re-read the model with no per-call values and without any
-#    MSSQL_ACCEPT_EULA (even one an earlier start left in this session): what the other wrappers and
-#    raw `docker compose` will resolve, in any shell, must be what `up` gets, so the license
-#    acceptance can't change the project, engine or template.
-if ($DatabaseEngine) {
-    $previous = Get-KitEnvValue -Name 'DATABASE_ENGINE' -Default 'postgresql'
-    Set-KitEnvValue -Name 'DATABASE_ENGINE' -Value $DatabaseEngine
-    if ($previous -cne $DatabaseEngine) { Write-KitLog "DATABASE_ENGINE set to '$DatabaseEngine' in .env." }
-}
-if ($Template) {
-    $previous = Get-KitEnvValue -Name 'DATABASE_TEMPLATE' -Default 'minimal'
-    Set-KitEnvValue -Name 'DATABASE_TEMPLATE' -Value $Template
-    if ($previous -cne $Template) {
-        Write-KitLog "DATABASE_TEMPLATE set to '$Template' in .env."
-        Write-KitLog 'This only affects a database that has not been initialized yet: if one already'
-        Write-KitLog 'exists with a different template, init-template will warn and skip instead of'
-        Write-KitLog "reloading. Run './reset.ps1 -Start' to switch templates on existing data."
+finally {
+    if ($optionsPending) {
+        Write-KitWarn "start stopped before saving your options in .env. To use them, repeat them: $startHint"
     }
 }
 $reread = Get-KitComposeModel -Values @{ MSSQL_ACCEPT_EULA = $null }

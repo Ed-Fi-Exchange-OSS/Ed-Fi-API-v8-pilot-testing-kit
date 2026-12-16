@@ -138,15 +138,24 @@ option_values=()
 [ -z "$engine" ] || option_values+=("DATABASE_ENGINE=$engine")
 [ -z "$template" ] || option_values+=("DATABASE_TEMPLATE=$template")
 
+# The options reach .env only in step 6, so that a refused start never changes an existing .env. If anything
+# stops this script before then, a plain ./start.sh would use .env's engine and template instead (on a fresh
+# .env, PostgreSQL and minimal), so the last line printed is the command to repeat.
+start_hint="./start.sh"
+[ -z "$engine" ] || start_hint="$start_hint --database-engine $engine"
+[ -z "$template" ] || start_hint="$start_hint --template $template"
+[ "$accept_eula" = false ] || start_hint="$start_hint --accept-sql-server-eula"
+warn_options_not_saved() {
+    kit_warn "start stopped before saving your options in .env. To use them, repeat them: $start_hint"
+}
+[ ${#option_values[@]} -eq 0 ] || trap warn_options_not_saved EXIT
+
 # 2. A fresh checkout gets its .env. Its guard against existing volumes reads the model with the
 #    options, so a SQL Server first start needs only SQL Server's settings. Then check that each
 #    option can be written, so nothing is asked before a write that would be refused.
 kit_ensure_env ${option_values[@]+"${option_values[@]}"}
 [ -z "$engine" ] || kit_env_check_settable DATABASE_ENGINE
 [ -z "$template" ] || kit_env_check_settable DATABASE_TEMPLATE
-
-start_hint="./start.sh"
-[ -z "$engine" ] || start_hint="./start.sh --database-engine $engine"
 
 # 3. The candidate model (the options, nothing else added) says whether this is a SQL Server start.
 #    A switch of an initialized stack is sent to reset before anything is asked.
@@ -207,6 +216,7 @@ if [ -n "$template" ]; then
         kit_log "reloading. Run './reset.sh --start' to switch templates on existing data."
     fi
 fi
+trap - EXIT
 kit_compose_model -MSSQL_ACCEPT_EULA
 if [ "$KIT_MODEL_PROJECT" != "$launch_project" ] || [ "$KIT_MODEL_ENGINE" != "$launch_engine" ] ||
     [ "$KIT_MODEL_TEMPLATE" != "$launch_template" ]; then

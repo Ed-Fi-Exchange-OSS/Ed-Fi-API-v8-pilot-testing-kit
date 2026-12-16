@@ -11,7 +11,9 @@
 #     never those of another copy of the kit on the same host, which it can't always tell apart by name, or
 #     of another Compose file run from the kit folder;
 #   - a port range, which start accepts, doesn't make it fail after reset --start has deleted the data;
-#   - SQL Server is refused on a host that isn't amd64, by reset --start before it deletes anything.
+#   - SQL Server is refused on a host that isn't amd64, by reset --start before it deletes anything;
+#   - when start stops before it has saved its engine and template options, its last line is the command to
+#     repeat, and repeating it after the fix starts that engine and template.
 #
 # Starts no stack: the databases are empty volumes with the labels Compose would give them, each kit's
 # containers are one that Compose creates but never starts, and stubs of `docker` answer for another
@@ -25,6 +27,7 @@ set -euo pipefail
 kit_dir=${1:?usage: assert-no-stack-cases.sh <kit-dir>}
 real_docker=$(command -v docker)
 unset DATABASE_ENGINE DATABASE_TEMPLATE COMPOSE_PROJECT_NAME KIT_PROJECT_NAME
+unset HTTPS_PORT HTTP_PORT PUBLIC_ORIGIN MSSQL_PORT
 
 # The default project, in .env.example, and the one of a second copy of the kit that was given its own name.
 default="kit-no-stack-$$"
@@ -45,7 +48,9 @@ remove_projects() {
 }
 
 scratch=$(mktemp -d)
+listener=""
 cleanup() {
+    [ -z "$listener" ] || kill "$listener" 2>/dev/null || true
     remove_projects
     rm -rf "$scratch"
 }
@@ -183,7 +188,34 @@ expect_nothing_deleted() {
     rm -f .runtime/bootstrap-credentials.json
 }
 
-# check_cases -- every case, with the commands in the arrays start, start_mssql, reset and reset_start.
+# expect_repeat <text> <command-line> -- the command line must fail with <text> in its output, and the last
+# line printed must say to repeat that same command line.
+expect_repeat() {
+    expect_refusal "$1" "${run_line[@]}" "$2"
+    if [ "$(tail -n 1 <<<"$output" | sed 's/.* repeat them: //')" != "$2" ]; then
+        fail "the last line doesn't say to repeat '$2':"
+        printf '%s\n' "$output"
+    fi
+}
+
+# hold_port <port> -- accepts connections on 127.0.0.1:<port> until release_port.
+hold_port() {
+    python3 -m http.server "$1" --bind 127.0.0.1 >/dev/null 2>&1 &
+    listener=$!
+    for _ in $(seq 1 50); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+        sleep 0.1
+    done
+    fail "could not listen on port $1."
+}
+release_port() {
+    kill "$listener"
+    wait "$listener" 2>/dev/null || true
+    listener=""
+}
+
+# check_cases -- every case, with the commands in the arrays start, start_mssql, reset and reset_start. In
+# start_options, a command line that run_line can run, both of start's options differ from a new .env's.
 check_cases() {
     echo "- a .env from 8.1.0-beta1"
     # beta1 had the same settings under CMS_* names.
@@ -284,6 +316,35 @@ check_cases() {
     remove_projects
     PATH="$scratch/arm64:$PATH" expect_refusal "SQL Server needs an amd64 host" "${start_mssql[@]}"
     rm -f .env
+
+    echo "- start stops before it has saved its options"
+    HTTPS_PORT=8443 expect_repeat "HTTPS_PORT is 8443 but PUBLIC_ORIGIN" "$start_options $accept"
+    rm -f .env
+    HTTP_PORT=443 expect_repeat "HTTPS_PORT and HTTP_PORT are both 443" "$start_options $accept"
+    rm -f .env
+    expect_repeat "No terminal to ask whether you accept" "$start_options"
+    rm -f .env
+    create_volumes "$default"
+    cp .env.example .env
+    expect_refusal "then $start_options. Nothing was changed." "${run_line[@]}" "$start_options"
+    rm -f .env
+    remove_projects
+
+    echo "- a taken port, then the command that start says to repeat"
+    hold_port 1435
+    expect_repeat "already in use: MSSQL_PORT=1435" "$start_options $accept"
+    release_port
+    sed -i 's/^MSSQL_PORT=.*/MSSQL_PORT=1436/' .env
+    PATH="$scratch/no-up:$PATH" run "${run_line[@]}" "$(tail -n 1 <<<"$output" | sed 's/.* repeat them: //')"
+    if [ "$status" -eq 0 ] && grep -qF "reached docker compose up" <<<"$output" &&
+        ! grep -qF "repeat them:" <<<"$output" &&
+        grep -qx DATABASE_ENGINE=mssql .env && grep -qx DATABASE_TEMPLATE=populated .env; then
+        echo "OK: start went on to docker compose up with SQL Server and the populated template"
+    else
+        fail "repeating the command didn't start SQL Server with the populated template (exit $status):"
+        printf '%s\n' "$output"
+    fi
+    rm -f .env
 }
 
 echo "Bash"
@@ -291,6 +352,9 @@ start=(./start.sh)
 start_mssql=(./start.sh --database-engine mssql)
 reset=(./reset.sh --force)
 reset_start=(./reset.sh --force --start)
+run_line=(bash -c)
+start_options="./start.sh --database-engine mssql --template populated"
+accept=--accept-sql-server-eula
 check_cases
 
 echo "PowerShell"
@@ -298,6 +362,9 @@ start=(pwsh -NoProfile -File ./start.ps1)
 start_mssql=(pwsh -NoProfile -File ./start.ps1 -DatabaseEngine mssql)
 reset=(pwsh -NoProfile -File ./reset.ps1 -Force)
 reset_start=(pwsh -NoProfile -File ./reset.ps1 -Force -Start)
+run_line=(pwsh -NoProfile -Command)
+start_options="./start.ps1 -DatabaseEngine mssql -Template populated"
+accept=-AcceptSqlServerEula
 check_cases
 
 [ "$failed" -eq 0 ] || exit 1

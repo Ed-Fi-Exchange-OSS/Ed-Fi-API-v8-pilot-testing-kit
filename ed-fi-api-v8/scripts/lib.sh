@@ -869,7 +869,7 @@ kit_accept_sql_server_license() {
         return 0
     fi
     [ -t 0 ] || kit_die "No terminal to ask whether you accept the SQL Server license terms. Read" \
-        "them at $KIT_SQL_SERVER_LICENSE_URL and re-run with --accept-sql-server-eula to accept."
+        "them at $KIT_SQL_SERVER_LICENSE_URL and, to accept, add --accept-sql-server-eula to your command."
     printf 'Do you accept the SQL Server license terms? [y/N] '
     read -r answer || answer=""
     case "$answer" in

@@ -120,6 +120,18 @@ jobs:
       - name: Run the smoke test
         run: ./ed-fi-api-v8/smoke-test.sh
 
+      # SQL Server's usage data must not find Microsoft's servers (dns in compose.db-mssql.yml). This checks
+      # name lookup only, not that the container is cut off from the network.
+      - name: Check that the database can't look up names outside the kit
+        if: matrix.database_engine == 'mssql'
+        working-directory: ed-fi-api-v8
+        run: |
+          docker compose exec -T db getent hosts config
+          if docker compose exec -T db getent hosts settings-win.data.microsoft.com; then
+            echo "FAIL: the db container can look up Microsoft's servers."
+            exit 1
+          fi
+
       # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
       # the committed .env.example (tag and digest). Bash in every job, so one script serves both
       # shells; its output stays in the job log.
@@ -248,6 +260,19 @@ jobs:
           ./new-credential.ps1 -Shape sis -Name ci-sis
           ./new-credential.ps1 -Shape assessment -Name ci-assessment
           ./new-credential.ps1 -Shape warehouse -Name ci-warehouse
+
+      # SQL Server's usage data must not find Microsoft's servers (dns in compose.db-mssql.yml). This checks
+      # name lookup only, not that the container is cut off from the network.
+      - name: Check that the database can't look up names outside the kit
+        if: matrix.database_engine == 'mssql'
+        shell: bash
+        working-directory: ed-fi-api-v8
+        run: |
+          docker compose exec -T db getent hosts config
+          if docker compose exec -T db getent hosts settings-win.data.microsoft.com; then
+            echo "FAIL: the db container can look up Microsoft's servers."
+            exit 1
+          fi
 
       # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
       # the committed .env.example (tag and digest). Bash in every job, so one script serves both

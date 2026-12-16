@@ -261,9 +261,11 @@ when you first start the kit:
 .\start.ps1 -DatabaseEngine mssql
 ```
 
-The option writes `DATABASE_ENGINE=mssql` to `.env` (you can also set that yourself before the first
-start), so later `start`, `stop`, `reset`, `smoke-test`, and `new-credential` runs use SQL Server
-without it. An exported `DATABASE_ENGINE` overrides `.env`, as it does for `docker compose` itself.
+The option writes `DATABASE_ENGINE=mssql` to `.env` once `start`'s checks pass (you can also set that
+yourself before the first start). If `start` stops before that, for example because a port is taken, its
+last line is the command to repeat, with your options. Once it's saved, later `start`, `stop`, `reset`,
+`smoke-test`, and `new-credential` runs use SQL Server without it. An exported `DATABASE_ENGINE` overrides
+`.env`, as it does for `docker compose` itself.
 Add `--template populated` / `-Template populated` as usual: both templates and the smoke test work
 on either engine. On success, `start` prints `Database engine: mssql`.
 
@@ -306,6 +308,10 @@ on either engine. On success, `start` prints `Database engine: mssql`.
   `sa` with `MSSQL_SA_PASSWORD` from your `.env`; the database is `MSSQL_DB_NAME` (default
   `edfi_datamanagementservice`). SQL Server uses a self-signed certificate, so tell your tool to trust
   it (for example `TrustServerCertificate=true`, or `-C` with `sqlcmd`).
+- **Usage data.** SQL Server Developer edition collects usage data for Microsoft, and Microsoft offers no
+  way to turn that off in this edition. The kit's database container can't look up names outside the kit,
+  so SQL Server can't find Microsoft's servers to send it. This isn't a firewall: the container can still
+  connect to an IP address directly.
 - **There is no PGAdmin on SQL Server.** PGAdmin works only with PostgreSQL. On SQL Server it isn't
   started, `start` doesn't print its URL, and `https://localhost/pgadmin/` returns the kit's `503`
   "service is not reachable" response.

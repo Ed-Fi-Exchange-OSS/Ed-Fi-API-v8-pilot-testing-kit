@@ -911,7 +911,7 @@ function Confirm-KitSqlServerLicense {
     }
     if ([Console]::IsInputRedirected) {
         Stop-KitWithError ('No terminal to ask whether you accept the SQL Server license terms. Read them ' +
-            "at $script:KitSqlServerLicenseUrl and re-run with -AcceptSqlServerEula to accept.")
+            "at $script:KitSqlServerLicenseUrl and, to accept, add -AcceptSqlServerEula to your command.")
     }
     $answer = Read-Host 'Do you accept the SQL Server license terms? [y/N]'
     if ("$answer".Trim() -in @('y', 'yes')) { return }

@@ -33,6 +33,12 @@ services:
     # Docker's init runs as PID 1: it forwards `docker stop`'s SIGTERM to sqlservr, which shuts down
     # cleanly, and reaps the entrypoint's finished initialization job.
     init: true
+    # SQL Server Developer edition sends usage data to Microsoft, and Microsoft offers no opt-out for it. With
+    # no DNS server to ask (nothing listens on the container's own 127.0.0.1), it can't find Microsoft's
+    # servers (NFR-SEC-6, FR-MET-9). Docker still answers service names such as config. This is not a
+    # firewall: a connection to an IP address still works. An internal network would be stricter, but Docker
+    # publishes no host port from one.
+    dns: 127.0.0.1
     environment:
       # No default. Start sets MSSQL_ACCEPT_EULA=Y for its own run only when the participant accepts
       # the license; it is never stored in .env.
