@@ -26,8 +26,11 @@ DESTRUCTIVE. Removes every persisted volume of the kit's Compose project -- the 
 engine (PostgreSQL's and SQL Server's), the ApiSchema volume, the Data Standard download cache, and
 pgAdmin's data -- and every file under .runtime/ except .runtime/.gitkeep: the bootstrap credentials
 and any provisioned integration credentials become invalid. .env and the TLS certificate
-(ssl/server.crt, ssl/server.key) are kept. This is also the way to switch DATABASE_ENGINE. If .env is
-missing, the settings in .env.example are used, and the next start creates a new .env.
+(ssl/server.crt, ssl/server.key) are kept. This is also the way to switch DATABASE_ENGINE.
+
+If .env is missing, the project is the one whose containers were started from this folder, and the next
+start creates a new .env. If that doesn't settle it, reset changes nothing, even with --force, and asks
+for the name in KIT_PROJECT_NAME: the default project may belong to another copy of the kit.
 
 The project is the one Compose resolves from .env and exported variables (KIT_PROJECT_NAME,
 COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
@@ -91,7 +94,8 @@ kit_require_compose
 # Compose needs every .env variable even to tear down. A missing .env (e.g. one just deleted to upgrade from
 # beta1) isn't created here: kit_ensure_env refuses to while the volumes this script deletes exist. Instead
 # .env.example stands in for it, as in kit_compose_model (Compose honors --env-file only when ./.env is
-# missing), and the next start creates .env.
+# missing), and the next start creates .env. It stands in for the settings only: its project name can be
+# another kit's on this host, so kit_find_project_without_env decides the project, below.
 env_args=()
 kept="Kept: .env and the TLS certificate (ssl/server.crt, ssl/server.key)."
 if [ -f "$KIT_DIR/.env" ]; then
@@ -99,7 +103,6 @@ if [ -f "$KIT_DIR/.env" ]; then
 else
     env_args=(--env-file .env.example)
     kept="Kept: the TLS certificate (ssl/server.crt, ssl/server.key)."
-    kit_log "No .env found: resetting with the settings in .env.example. ./start.sh creates a new .env."
 fi
 
 # With --start, an exported but empty DATABASE_ENGINE makes Compose resolve postgresql whatever .env
@@ -112,8 +115,19 @@ fi
 # The project, resolved once from Compose's model (DMS-1740 decision 9) and used for the
 # confirmation, `down` and the volume removal alike, so the name shown is the project deleted. The
 # engine from the same model is the one the --start run of ./start.sh will resolve.
-kit_compose_model
-project="$KIT_MODEL_PROJECT"
+if [ -f "$KIT_DIR/.env" ]; then
+    kit_compose_model
+    project="$KIT_MODEL_PROJECT"
+else
+    kit_find_project_without_env
+    project="$KIT_FOUND_PROJECT"
+    kit_log "No .env found: resetting Compose project '$project'. ./start.sh creates a new .env."
+    if [ "$start_after" = true ] && [ "$project" != "$KIT_DEFAULT_PROJECT" ]; then
+        kit_die "--start would create a .env for Compose project '$KIT_DEFAULT_PROJECT', not for" \
+            "'$project'. Run reset without --start, then create .env from .env.example with" \
+            "KIT_PROJECT_NAME=$project, and start. Nothing was changed."
+    fi
+fi
 
 # With --start, what start would refuse on configuration alone is refused here, before anything is
 # deleted, with start's own checks on this model: on SQL Server, the SQL Server settings and the

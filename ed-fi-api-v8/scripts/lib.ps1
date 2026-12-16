@@ -67,6 +67,9 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           digits or underscores or is a name SQL Server reserves
     Confirm-KitSqlServerLicense [-Accepted]
                                           show the license link and ask; fatal unless accepted
+    Find-KitProjectWithoutEnv            for reset when .env is missing: an object with Project, the project
+                                          it may delete, and DefaultProject, the one a new .env would
+                                          have; fatal if the project could be another copy of the kit's
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
                                           left after `down -v`
     Assert-KitDatabaseVolume -Model M    error, changing nothing, if POSTGRES_IMAGE pins PostgreSQL
@@ -602,7 +605,8 @@ function Stop-KitComposeConfigError {
                 (Select-String -LiteralPath $envFile -Pattern '^CMS_' -CaseSensitive -Quiet)) {
                 Stop-KitWithError ("$missing is not set, and .env has beta1's CMS_* variable names. This " +
                     "looks like a beta1 .env, which also pins beta1 images, so don't add the missing " +
-                    'variables to it. Delete .env and run ./reset.ps1 -Force, then see ' +
+                    'variables to it. Note its KIT_PROJECT_NAME if you changed it, delete .env and run ' +
+                    './reset.ps1 -Force, then see ' +
                     "'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed.")
             }
             Stop-KitWithError "$missing must be set in .env."
@@ -913,6 +917,68 @@ function Confirm-KitSqlServerLicense {
     Stop-KitWithError 'The SQL Server license terms were not accepted. Nothing was started.'
 }
 
+# Find-KitProjectWithoutEnv -- for reset when .env is missing. Only .env says which project this folder's kit
+# uses, and the default name in .env.example can belong to another copy of the kit on this host, whose data
+# reset must never delete. So returns as Project, in this order:
+#   - the project named by KIT_PROJECT_NAME or COMPOSE_PROJECT_NAME set in this session: the user chose it;
+#   - the one project whose containers were started from this folder, which Compose records on each container;
+#   - the default project, if it has no container and no volume, so that there is nothing to delete.
+# Anything else is fatal, -Force or not: containers of several projects from this folder, a project that also
+# has containers from another folder, or a default project with data and nothing to show whose it is. A folder
+# that can't be matched (moved, or reached through a link) ends there too, never in a deletion.
+# DefaultProject is the project of the .env that start would create. kit_find_project_without_env in lib.sh
+# does the same.
+function Find-KitProjectWithoutEnv {
+    $default = Get-KitComposeModel -Values @{ KIT_PROJECT_NAME = $null; COMPOSE_PROJECT_NAME = $null }
+    $result = [pscustomobject]@{ Project = (Get-KitComposeModel).Project; DefaultProject = $default.Project }
+    if ($env:KIT_PROJECT_NAME -or $env:COMPOSE_PROJECT_NAME) { return $result }
+
+    # Backquotes inside the template, because PowerShell before 7.3 drops double quotes on the way to docker.
+    $format = '{{.Label `com.docker.compose.project`}}\t{{.Label `com.docker.compose.project.working_dir`}}'
+    $lines = & docker ps -a --filter 'label=com.docker.compose.project.working_dir' --format $format 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Stop-KitWithError ('Could not list the Docker containers. Check that Docker is running, then try ' +
+            'again. Nothing was changed.')
+    }
+    $containers = @($lines | Where-Object { $_ } | ForEach-Object {
+            $name, $folder = "$_" -split "`t", 2
+            # Windows ignores the letter case of a path; elsewhere it counts.
+            $isHere = if ($IsWindows) { $folder -ieq $script:KitDir } else { $folder -ceq $script:KitDir }
+            [pscustomobject]@{ Project = $name; Folder = $folder; IsHere = $isHere }
+        })
+    $found = @($containers | Where-Object { $_.IsHere } | ForEach-Object { $_.Project } |
+            Select-Object -Unique)
+    $candidate = if ($found.Count -gt 0) { $found[0] } else { $result.Project }
+    $elsewhere = @($containers | Where-Object { $_.Project -ceq $candidate -and -not $_.IsHere } |
+            ForEach-Object { $_.Folder } | Select-Object -Unique) -join ', '
+    $rerun = "`$env:KIT_PROJECT_NAME = '$candidate'; ./reset.ps1; Remove-Item Env:KIT_PROJECT_NAME"
+
+    if ($found.Count -gt 1) {
+        Stop-KitWithError ('There is no .env, and the containers started from this folder belong to ' +
+            "several Compose projects: $($found -join ' '). Nothing was changed. Name the one to delete " +
+            "and run again, for example: $rerun")
+    }
+    if ($found.Count -eq 1) {
+        if ($elsewhere) {
+            Stop-KitWithError ("There is no .env, and Compose project '$candidate' has containers started " +
+                "from this folder and from another one ($elsewhere), so its data may belong to another " +
+                'copy of the kit. Nothing was changed. To delete it anyway, name the project and run ' +
+                "again: $rerun")
+        }
+        $result.Project = $candidate
+        return $result
+    }
+    $volumes = @(Get-KitExistingVolumes -Project $candidate)
+    if (-not $elsewhere -and $volumes.Count -eq 0) { return $result }
+    $origin = if ($elsewhere) { "its containers were started from $elsewhere" }
+    else { 'it has no containers that show where it came from' }
+    Stop-KitWithError ('There is no .env to say which Compose project this kit uses, and no container was ' +
+        "started from this folder ($script:KitDir). The default project, '$candidate', has data that may " +
+        "belong to another copy of the kit: $origin. Nothing was changed. If this kit had another " +
+        "KIT_PROJECT_NAME, use that name below. To delete the data of '$candidate' anyway, name it and run " +
+        "again: $rerun")
+}
+
 # Remove-KitEngineVolume -Project P -- DMS-1740 decision 7: `down -v` removes only volumes a selected
 # service mounts, so after it remove whatever is left of either engine's database volume and
 # pgAdmin's, matched by both labels.
@@ -958,8 +1024,8 @@ function Assert-KitDatabaseVolume {
     if ($image -match '^(\S*/)?postgres:(\d+)' -and [int]$Matches[2] -lt 18) {
         Stop-KitWithError ("POSTGRES_IMAGE pins PostgreSQL $($Matches[2]) ($image), " +
             'but this kit mounts the database volume for PostgreSQL 18 and later, so the data would ' +
-            'not be kept. This looks like a beta1 .env, which also pins a beta1 DMS_IMAGE. Delete .env ' +
-            'and run ./reset.ps1 -Force, then see ' +
+            'not be kept. This looks like a beta1 .env, which also pins a beta1 DMS_IMAGE. Note its ' +
+            'KIT_PROJECT_NAME if you changed it, delete .env and run ./reset.ps1 -Force, then see ' +
             "'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed.")
     }
     $volume = Get-KitProjectVolume -Project $Project -Volume 'db-data'

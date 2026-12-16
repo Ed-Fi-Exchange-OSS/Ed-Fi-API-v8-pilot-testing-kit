@@ -16,8 +16,11 @@
     every file under .runtime/ except .runtime/.gitkeep: the bootstrap credentials and any
     provisioned integration credentials become invalid. Keeps .env and the TLS certificate
     (ssl/server.crt, ssl/server.key): only data, not configuration, is destroyed. This is also the
-    way to switch DATABASE_ENGINE. If .env is missing, the settings in .env.example are used, and the
-    next start creates a new .env.
+    way to switch DATABASE_ENGINE.
+
+    If .env is missing, the project is the one whose containers were started from this folder, and the
+    next start creates a new .env. If that doesn't settle it, reset changes nothing, even with -Force, and
+    asks for the name in KIT_PROJECT_NAME: the default project may belong to another copy of the kit.
 
     The project is the one Compose resolves from .env and session variables (KIT_PROJECT_NAME,
     COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
@@ -94,7 +97,8 @@ Assert-KitComposeAvailable
 # Compose needs every .env variable even to tear down. A missing .env (e.g. one just deleted to upgrade from
 # beta1) isn't created here: Initialize-KitEnvFile refuses to while the volumes this script deletes exist.
 # Instead .env.example stands in for it, as in Get-KitComposeModel (Compose honors --env-file only when
-# ./.env is missing), and the next start creates .env.
+# ./.env is missing), and the next start creates .env. It stands in for the settings only: its project name
+# can be another kit's on this host, so Find-KitProjectWithoutEnv decides the project, below.
 $envArgs = @()
 $kept = 'Kept: .env and the TLS certificate (ssl/server.crt, ssl/server.key).'
 if (Test-Path -LiteralPath (Join-Path $KitDir '.env')) {
@@ -103,7 +107,6 @@ if (Test-Path -LiteralPath (Join-Path $KitDir '.env')) {
 else {
     $envArgs = @('--env-file', '.env.example')
     $kept = 'Kept: the TLS certificate (ssl/server.crt, ssl/server.key).'
-    Write-KitLog 'No .env found: resetting with the settings in .env.example. ./start.ps1 creates a new .env.'
 }
 
 # With -Start, a DATABASE_ENGINE set but empty in this session makes Compose resolve postgresql
@@ -118,6 +121,16 @@ if ($Start) {
 # engine from the same model is the one the -Start run of start.ps1 will resolve.
 $model = Get-KitComposeModel
 $project = $model.Project
+if (-not (Test-Path -LiteralPath (Join-Path $KitDir '.env'))) {
+    $target = Find-KitProjectWithoutEnv
+    $project = $target.Project
+    Write-KitLog "No .env found: resetting Compose project '$project'. ./start.ps1 creates a new .env."
+    if ($Start -and $project -cne $target.DefaultProject) {
+        Stop-KitWithError ("-Start would create a .env for Compose project '$($target.DefaultProject)', " +
+            "not for '$project'. Run reset without -Start, then create .env from .env.example with " +
+            "KIT_PROJECT_NAME=$project, and start. Nothing was changed.")
+    }
+}
 
 # With -Start, what start would refuse on configuration alone is refused here, before anything is
 # deleted, with start's own checks on this model: on SQL Server, the SQL Server settings and the

@@ -64,6 +64,9 @@
 #                                     underscores or is a name SQL Server reserves
 #   kit_accept_sql_server_license <option-given:true|false>
 #                                     show the license link and ask; kit_die unless accepted
+#   kit_find_project_without_env     for reset when .env is missing: sets KIT_FOUND_PROJECT to the project
+#                                     it may delete and KIT_DEFAULT_PROJECT to the one a new .env would
+#                                     have; kit_die if the project could be another copy of the kit's
 #   kit_remove_engine_volumes <project>
 #                                     remove any db-data, mssql-data or pgadmin-data volume of
 #                                     <project> left after `down -v`
@@ -609,8 +612,8 @@ _kit_compose_config_failed() {
         if grep -q '^CMS_' "$(_kit_env_file)" 2>/dev/null; then
             kit_die "$missing is not set, and .env has beta1's CMS_* variable names. This looks like a" \
                 "beta1 .env, which also pins beta1 images, so don't add the missing variables to it." \
-                "Delete .env and run ./reset.sh --force, then see 'Upgrading from 8.1.0-beta1' in" \
-                "docs/troubleshooting.md. Nothing was changed."
+                "Note its KIT_PROJECT_NAME if you changed it, delete .env and run ./reset.sh --force, then" \
+                "see 'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed."
         fi
         kit_die "$missing must be set in .env."
     fi
@@ -874,6 +877,75 @@ kit_accept_sql_server_license() {
     kit_die "The SQL Server license terms were not accepted. Nothing was started."
 }
 
+# kit_find_project_without_env -- for reset when .env is missing. Only .env says which project this folder's
+# kit uses, and the default name in .env.example can belong to another copy of the kit on this host, whose
+# data reset must never delete. So sets KIT_FOUND_PROJECT to, in this order:
+#   - the project named by an exported KIT_PROJECT_NAME or COMPOSE_PROJECT_NAME: the user chose it;
+#   - the one project whose containers were started from this folder, which Compose records on each container;
+#   - the default project, if it has no container and no volume, so that there is nothing to delete.
+# Anything else is fatal, --force or not: containers of several projects from this folder, a project that also
+# has containers from another folder, or a default project with data and nothing to show whose it is. A folder
+# that can't be matched (moved, or reached through a link) ends there too, never in a deletion.
+# Also sets KIT_DEFAULT_PROJECT, the project of the .env that start would create, and leaves KIT_MODEL_* as
+# kit_compose_model does. Find-KitProjectWithoutEnv in lib.ps1 does the same.
+kit_find_project_without_env() {
+    local containers here project folder candidate found="" count=0 elsewhere="" origin
+    kit_compose_model -KIT_PROJECT_NAME -COMPOSE_PROJECT_NAME
+    # shellcheck disable=SC2034  # read by reset.sh
+    KIT_DEFAULT_PROJECT="$KIT_MODEL_PROJECT"
+    kit_compose_model
+    KIT_FOUND_PROJECT="$KIT_MODEL_PROJECT"
+    [ -z "${KIT_PROJECT_NAME:-}${COMPOSE_PROJECT_NAME:-}" ] || return 0
+
+    containers=$(docker ps -a --filter "label=com.docker.compose.project.working_dir" --format \
+        '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}' \
+        2>/dev/null) ||
+        kit_die "Could not list the Docker containers. Check that Docker is running, then try again." \
+            "Nothing was changed."
+    here="$KIT_DIR"
+    # In Git Bash, Compose still records a Windows path, and Windows ignores its letter case.
+    if command -v cygpath >/dev/null 2>&1; then
+        here=$(cygpath -w "$KIT_DIR")
+        shopt -s nocasematch
+    fi
+    while IFS=$'\t' read -r project folder; do
+        [[ -n "$project" && "$folder" == "$here" && " $found " != *" $project "* ]] || continue
+        found="${found:+$found }$project"
+        count=$((count + 1))
+    done <<<"$containers"
+    candidate="${found:-$KIT_FOUND_PROJECT}"
+    while IFS=$'\t' read -r project folder; do
+        [[ "$project" == "$candidate" && "$folder" != "$here" ]] || continue
+        [[ ", $elsewhere, " == *", $folder, "* ]] || elsewhere="${elsewhere:+$elsewhere, }$folder"
+    done <<<"$containers"
+    shopt -u nocasematch
+
+    if [ "$count" -gt 1 ]; then
+        kit_die "There is no .env, and the containers started from this folder belong to several Compose" \
+            "projects: $found. Nothing was changed. Name the one to delete and run again, for example:" \
+            "KIT_PROJECT_NAME=${found%% *} ./reset.sh"
+    fi
+    if [ "$count" -eq 1 ]; then
+        [ -z "$elsewhere" ] ||
+            kit_die "There is no .env, and Compose project '$found' has containers started from this folder" \
+                "and from another one ($elsewhere), so its data may belong to another copy of the kit." \
+                "Nothing was changed. To delete it anyway, name the project and run again:" \
+                "KIT_PROJECT_NAME=$found ./reset.sh"
+        KIT_FOUND_PROJECT="$found"
+        return 0
+    fi
+    _kit_existing_volumes "$candidate"
+    [ -n "$elsewhere$KIT_EXISTING_VOLUMES" ] || return 0
+    origin="it has no containers that show where it came from"
+    [ -z "$elsewhere" ] || origin="its containers were started from $elsewhere"
+    kit_die "There is no .env to say which Compose project this kit uses, and no container was started from" \
+        "this folder ($here). The default project, '$candidate', has data that may belong to another copy" \
+        "of the kit: $origin. Nothing was changed. If this kit had another KIT_PROJECT_NAME, use that name" \
+        "below." \
+        "To delete the data of '$candidate' anyway, name it and run again:" \
+        "KIT_PROJECT_NAME=$candidate ./reset.sh"
+}
+
 # kit_remove_engine_volumes <project> -- DMS-1740 decision 7: `down -v` removes only volumes a
 # selected service mounts, so after it remove whatever is left of either engine's database volume
 # and pgAdmin's, matched by both labels.
@@ -914,8 +986,9 @@ kit_check_db_volume() {
     if [ -n "$major" ] && [ "$major" -lt 18 ]; then
         kit_die "POSTGRES_IMAGE pins PostgreSQL $major ($image), but this kit mounts" \
             "the database volume for PostgreSQL 18 and later, so the data would not be kept. This looks" \
-            "like a beta1 .env, which also pins a beta1 DMS_IMAGE. Delete .env and run ./reset.sh --force, then" \
-            "see 'Upgrading from 8.1.0-beta1' in docs/troubleshooting.md. Nothing was changed."
+            "like a beta1 .env, which also pins a beta1 DMS_IMAGE. Note its KIT_PROJECT_NAME if you" \
+            "changed it, delete .env and run ./reset.sh --force, then see 'Upgrading from 8.1.0-beta1' in" \
+            "docs/troubleshooting.md. Nothing was changed."
     fi
     _kit_project_volume "$project" db-data
     volume="$KIT_PROJECT_VOLUME"
