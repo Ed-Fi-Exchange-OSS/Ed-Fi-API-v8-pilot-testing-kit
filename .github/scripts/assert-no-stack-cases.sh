@@ -8,13 +8,15 @@
 # PowerShell (FR-LIFE-3):
 #   - a .env from 8.1.0-beta1 is recognized, and the message points to the upgrade guide;
 #   - reset works without a .env, as that guide has participants do, and deletes both engines' volumes, but
-#     never those of another copy of the kit on the same host, which it can't always tell apart by name;
+#     never those of another copy of the kit on the same host, which it can't always tell apart by name, or
+#     of another Compose file run from the kit folder;
+#   - a port range, which start accepts, doesn't make it fail after reset --start has deleted the data;
 #   - SQL Server is refused on a host that isn't amd64, by reset --start before it deletes anything.
 #
 # Starts no stack: the databases are empty volumes with the labels Compose would give them, each kit's
-# containers are one that Compose creates but never starts, and another architecture is a stub `docker` that
-# answers only that question. Everything runs in temporary copies of the kit, whose .env.example names Compose
-# projects of their own, so a .env or a stack of the checkout is never touched.
+# containers are one that Compose creates but never starts, and stubs of `docker` answer for another
+# architecture and for `docker compose up`. Everything runs in temporary copies of the kit, whose .env.example
+# names Compose projects of their own, so a .env or a stack of the checkout is never touched.
 #
 # Usage: assert-no-stack-cases.sh <kit-dir>    on Linux, with pwsh installed.
 
@@ -27,12 +29,14 @@ unset DATABASE_ENGINE DATABASE_TEMPLATE COMPOSE_PROJECT_NAME KIT_PROJECT_NAME
 # The default project, in .env.example, and the one of a second copy of the kit that was given its own name.
 default="kit-no-stack-$$"
 second="$default-second"
+# The project of a Compose file that isn't the kit's.
+helper="$default-helper"
 
 containers() { docker ps -aq --filter "label=com.docker.compose.project=$1"; }
 volumes() { docker volume ls -q --filter "label=com.docker.compose.project=$1"; }
 remove_projects() {
     local project
-    for project in "$default" "$second"; do
+    for project in "$default" "$second" "$helper"; do
         containers "$project" | xargs -r docker rm -f >/dev/null
         volumes "$project" | xargs -r docker volume rm >/dev/null
         docker network ls -q --filter "label=com.docker.compose.project=$project" |
@@ -47,12 +51,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The kit under test, and a folder that stands for another copy of it.
+# The kit under test, and another copy of it.
 cp -R "$kit_dir" "$scratch/kit"
-mkdir "$scratch/other"
 cd "$scratch/kit"
 rm -f .env
 sed -i "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=$default/" .env.example
+cp -R "$scratch/kit" "$scratch/other"
 
 cat >"$scratch/one-container.yml" <<'YAML'
 services:
@@ -66,6 +70,21 @@ cat >"$scratch/arm64/docker" <<STUB
 if [ "\$*" = "info --format {{.Architecture}}" ]; then echo aarch64; else exec "$real_docker" "\$@"; fi
 STUB
 chmod +x "$scratch/arm64/docker"
+
+# `up` only says that it was reached. `exec` succeeds too, because start ends with a query to the database,
+# and reset.ps1 -Start exits with the code of that last call.
+mkdir "$scratch/no-up"
+cat >"$scratch/no-up/docker" <<STUB
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    case "\$arg" in
+        up) echo "reached docker compose up"; exit 0 ;;
+        exec) exit 0 ;;
+    esac
+done
+exec "$real_docker" "\$@"
+STUB
+chmod +x "$scratch/no-up/docker"
 
 failed=0
 fail() {
@@ -83,11 +102,26 @@ create_volumes() {
 }
 
 # create_container <project> <folder> [service] -- a container of <project> that Compose records as started
-# from <folder>. Another service name adds one to the project instead of replacing the first.
+# from the compose.yml of the kit in <folder>. It is a small service from a second file, which Compose lists
+# next to compose.yml, so no image of the kit is pulled. Another service name adds one to the project instead
+# of replacing the first.
 create_container() {
     sed "s/^  one:/  ${3:-one}:/" "$scratch/one-container.yml" >"$2/one-container.yml"
-    (cd "$2" && docker compose -p "$1" -f one-container.yml create >/dev/null 2>&1)
+    (cd "$2" && docker compose -p "$1" --env-file .env.example -f compose.yml -f one-container.yml \
+        create "${3:-one}" >/dev/null 2>&1)
     rm "$2/one-container.yml"
+}
+
+# create_helper <project> -- a container of <project> started from the kit folder, but not from compose.yml.
+create_helper() {
+    cp "$scratch/one-container.yml" helper.yml
+    docker compose -p "$1" -f helper.yml create >/dev/null 2>&1
+    rm helper.yml
+}
+
+# expect_container <project> -- the project must still have a container.
+expect_container() {
+    [ -n "$(containers "$1")" ] || fail "the container of project $1 was deleted."
 }
 
 # expect_kept <project> -- both of the project's volumes must still exist.
@@ -183,7 +217,7 @@ check_cases() {
 
     echo "- no .env, and one project has containers from both folders"
     create_container "$default" . two
-    expect_refusal "has containers started from this folder and from another one" "${reset[@]}"
+    expect_refusal "from this folder's compose.yml and others that were not" "${reset[@]}"
     expect_kept "$default"
     remove_projects
 
@@ -207,6 +241,39 @@ check_cases() {
     KIT_PROJECT_NAME="$default-mistyped" expect_nothing_deleted "${reset[@]}"
     expect_kept "$second"
     KIT_PROJECT_NAME="$second" expect_reset "$second" "${reset[@]}"
+
+    echo "- no .env, and another Compose file was run from this folder"
+    create_volumes "$helper"
+    create_helper "$helper"
+    expect_nothing_deleted "${reset[@]}"
+    create_volumes "$default"
+    expect_refusal "no container was started from this folder's compose.yml" "${reset[@]}"
+    expect_kept "$default"
+    create_container "$default" .
+    expect_reset "$default" "${reset[@]}"
+    expect_kept "$helper"
+    expect_container "$helper"
+
+    echo "- no .env, and another Compose file was run from this folder under the default project's name"
+    create_helper "$default"
+    expect_refusal "its containers were started from $scratch/kit/helper.yml" "${reset[@]}"
+    expect_container "$default"
+    remove_projects
+
+    echo "- port ranges"
+    sed -e 's/^HTTP_PORT=.*/HTTP_PORT=8000-8010/' -e 's/^POSTGRES_PORT=.*/POSTGRES_PORT=5435-5440/' \
+        -e 's/^HTTPS_PORT=.*/HTTPS_PORT=8443/' \
+        -e 's|^PUBLIC_ORIGIN=.*|PUBLIC_ORIGIN=https://localhost:8443|' .env.example >.env
+    create_volumes "$default"
+    PATH="$scratch/no-up:$PATH" run "${reset_start[@]}"
+    if [ "$status" -eq 0 ] && grep -qF "reached docker compose up" <<<"$output"; then
+        echo "OK: reset deleted the data, and start went on to docker compose up"
+    else
+        fail "reset and start don't accept port ranges (exit $status):"
+        printf '%s\n' "$output"
+    fi
+    rm -f .env
+    remove_projects
 
     echo "- SQL Server on an arm64 host"
     create_volumes "$default"

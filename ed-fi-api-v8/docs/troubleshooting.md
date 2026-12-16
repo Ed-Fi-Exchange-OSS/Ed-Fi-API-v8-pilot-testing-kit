@@ -348,7 +348,8 @@ over. This deletes all Ed-Fi API v8 and Configuration Service data in the kit.
    ```
 
 2. **Reset.** This removes the containers and volumes of the kit in this folder. With no `.env`, `reset`
-   finds them by the folder they were started from; the next `start` creates your new `.env`:
+   finds them by the Compose file they were started from, this folder's `compose.yml`, and leaves other
+   Compose projects alone; the next `start` creates your new `.env`:
 
    ```shell
    # Bash
@@ -358,10 +359,11 @@ over. This deletes all Ed-Fi API v8 and Configuration Service data in the kit.
    .\reset.ps1 -Force
    ```
 
-   If no container was started from this folder (you removed them, or moved or re-downloaded the kit),
-   `reset` can't tell this kit's data from another copy's. It then changes nothing and shows how to
-   name the project to delete. If it says `Nothing was deleted`, it found no data under that name: if
-   you had changed `KIT_PROJECT_NAME`, your old data is still there under the other one.
+   If no container was started from this folder's `compose.yml` (you removed them, or moved or
+   re-downloaded the kit), `reset` can't tell this kit's data from another copy's. It then changes
+   nothing and shows how to name the project to delete. If it says `Nothing was deleted`, it found no
+   data under that name: if you had changed `KIT_PROJECT_NAME`, your old data is still there under the
+   other one.
 3. **Delete `http/.env`** if you created one for the REST Client files. Copy `http/.env.example` again
    after the new stack is running.
 4. **Continue with Setup.** Follow [Setup](../README.md#setup) from the start.

@@ -66,7 +66,7 @@
 #                                     show the license link and ask; kit_die unless accepted
 #   kit_find_project_without_env     for reset when .env is missing: sets KIT_FOUND_PROJECT to the project
 #                                     it may delete and KIT_DEFAULT_PROJECT to the one a new .env would
-#                                     have; kit_die if the project could be another copy of the kit's
+#                                     have; kit_die if the project may not be this kit's
 #   kit_project_exists <project>     true if <project> has a container (running or not) or a volume
 #   kit_remove_engine_volumes <project>
 #                                     remove any db-data, mssql-data or pgadmin-data volume of
@@ -633,7 +633,7 @@ _kit_compose_config_failed() {
 #   KIT_MODEL_PROJECT                the top-level name (the Compose project)
 #   KIT_MODEL_ENGINE                 AppSettings__Datastore of the config service
 #   KIT_MODEL_TEMPLATE               DATABASE_TEMPLATE of the init-template service
-#   KIT_MODEL_DB_PORT                the db service's published host port
+#   KIT_MODEL_DB_PORT                the db service's published host port, or range (5435-5440)
 #   KIT_MODEL_DB_IMAGE               the db service's image (POSTGRES_IMAGE on PostgreSQL)
 #   KIT_MODEL_HTTPS_PORT             nginx's published host port for 443 (HTTPS_PORT)
 #   KIT_MODEL_HTTP_PORT              nginx's published host port for 80 (HTTP_PORT)
@@ -738,7 +738,7 @@ kit_compose_model() {
     esac
     db_port_var=POSTGRES_PORT
     [ "$KIT_MODEL_ENGINE" = mssql ] && db_port_var=MSSQL_PORT
-    [[ "$KIT_MODEL_DB_PORT" =~ ^[0-9]+$ ]] ||
+    [[ "$KIT_MODEL_DB_PORT" =~ ^[0-9]+(-[0-9]+)?$ ]] ||
         kit_die "$db_port_var must be a port number; Compose resolved '$KIT_MODEL_DB_PORT'."
 }
 
@@ -882,15 +882,19 @@ kit_accept_sql_server_license() {
 # kit uses, and the default name in .env.example can belong to another copy of the kit on this host, whose
 # data reset must never delete. So sets KIT_FOUND_PROJECT to, in this order:
 #   - the project named by an exported KIT_PROJECT_NAME or COMPOSE_PROJECT_NAME: the user chose it;
-#   - the one project whose containers were started from this folder, which Compose records on each container;
+#   - the one project with containers started from this folder's compose.yml. Compose records the folder and
+#     the Compose files on each container. The folder alone proves nothing: a participant can run another
+#     Compose file from it, which is a project of its own;
 #   - the default project, if it has no container and no volume, so that there is nothing to delete.
-# Anything else is fatal, --force or not: containers of several projects from this folder, a project that also
-# has containers from another folder, or a default project with data and nothing to show whose it is. A folder
-# that can't be matched (moved, or reached through a link) ends there too, never in a deletion.
+# Anything else is fatal, --force or not: this compose.yml's containers in several projects, a project that
+# also has containers from anywhere else, or a default project that isn't empty and that nothing shows to be
+# this kit's. A folder that can't be matched (moved, or reached through a link) ends there too, never in a
+# deletion.
 # Also sets KIT_DEFAULT_PROJECT, the project of the .env that start would create, and leaves KIT_MODEL_* as
 # kit_compose_model does. Find-KitProjectWithoutEnv in lib.ps1 does the same.
 kit_find_project_without_env() {
-    local containers here project folder candidate found="" count=0 elsewhere="" origin
+    local containers here compose_file project folder files candidate found="" count=0 origin
+    local others="" shared=false elsewhere=""
     kit_compose_model -KIT_PROJECT_NAME -COMPOSE_PROJECT_NAME
     # shellcheck disable=SC2034  # read by reset.sh
     KIT_DEFAULT_PROJECT="$KIT_MODEL_PROJECT"
@@ -899,50 +903,59 @@ kit_find_project_without_env() {
     [ -z "${KIT_PROJECT_NAME:-}${COMPOSE_PROJECT_NAME:-}" ] || return 0
 
     containers=$(docker ps -a --filter "label=com.docker.compose.project.working_dir" --format \
-        '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}' \
-        2>/dev/null) ||
+        '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}\t'\
+'{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null) ||
         kit_die "Could not list the Docker containers. Check that Docker is running, then try again." \
             "Nothing was changed."
     here="$KIT_DIR"
+    compose_file="$KIT_DIR/compose.yml"
     # In Git Bash, Compose still records a Windows path, and Windows ignores its letter case.
     if command -v cygpath >/dev/null 2>&1; then
-        here=$(cygpath -w "$KIT_DIR")
+        here=$(cygpath -w "$here")
+        compose_file=$(cygpath -w "$compose_file")
         shopt -s nocasematch
     fi
-    while IFS=$'\t' read -r project folder; do
-        [[ -n "$project" && "$folder" == "$here" && " $found " != *" $project "* ]] || continue
-        found="${found:+$found }$project"
-        count=$((count + 1))
-    done <<<"$containers"
-    candidate="${found:-$KIT_FOUND_PROJECT}"
-    while IFS=$'\t' read -r project folder; do
-        [[ "$project" == "$candidate" && "$folder" != "$here" ]] || continue
-        [[ ", $elsewhere, " == *", $folder, "* ]] || elsewhere="${elsewhere:+$elsewhere, }$folder"
+    # The files are a comma-separated list: a compose.override.yml, for example, adds an entry.
+    while IFS=$'\t' read -r project folder files; do
+        [ -n "$project" ] || continue
+        if [[ "$folder" == "$here" && ",$files," == *",$compose_file,"* ]]; then
+            [[ " $found " != *" $project "* ]] || continue
+            found="${found:+$found }$project"
+            count=$((count + 1))
+        else
+            others="$others$project"$'\t'"${files:-$folder}"$'\n'
+        fi
     done <<<"$containers"
     shopt -u nocasematch
+    candidate="${found:-$KIT_FOUND_PROJECT}"
+    while IFS=$'\t' read -r project files; do
+        [ "$project" = "$candidate" ] || continue
+        shared=true
+        [[ ", $elsewhere, " == *", $files, "* ]] || elsewhere="${elsewhere:+$elsewhere, }$files"
+    done <<<"$others"
 
     if [ "$count" -gt 1 ]; then
-        kit_die "There is no .env, and the containers started from this folder belong to several Compose" \
-            "projects: $found. Nothing was changed. Name the one to delete and run again, for example:" \
-            "KIT_PROJECT_NAME=${found%% *} ./reset.sh"
+        kit_die "There is no .env, and the containers started from this folder's compose.yml belong to" \
+            "several Compose projects: $found. Nothing was changed. Name the one to delete and run again," \
+            "for example: KIT_PROJECT_NAME=${found%% *} ./reset.sh"
     fi
     if [ "$count" -eq 1 ]; then
-        [ -z "$elsewhere" ] ||
-            kit_die "There is no .env, and Compose project '$found' has containers started from this folder" \
-                "and from another one ($elsewhere), so its data may belong to another copy of the kit." \
-                "Nothing was changed. To delete it anyway, name the project and run again:" \
+        [ "$shared" = false ] ||
+            kit_die "There is no .env, and Compose project '$found' has containers started from this" \
+                "folder's compose.yml and others that were not ($elsewhere), so its data may not be only" \
+                "this kit's. Nothing was changed. To delete it anyway, name the project and run again:" \
                 "KIT_PROJECT_NAME=$found ./reset.sh"
         KIT_FOUND_PROJECT="$found"
         return 0
     fi
     _kit_existing_volumes "$candidate"
-    [ -n "$elsewhere$KIT_EXISTING_VOLUMES" ] || return 0
+    [ "$shared" = true ] || [ -n "$KIT_EXISTING_VOLUMES" ] || return 0
     origin="it has no containers that show where it came from"
-    [ -z "$elsewhere" ] || origin="its containers were started from $elsewhere"
+    [ "$shared" = false ] || origin="its containers were started from $elsewhere"
     kit_die "There is no .env to say which Compose project this kit uses, and no container was started from" \
-        "this folder ($here). The default project, '$candidate', has data that may belong to another copy" \
-        "of the kit: $origin. Nothing was changed. If this kit had another KIT_PROJECT_NAME, use that name" \
-        "below." \
+        "this folder's compose.yml ($here). The default project, '$candidate', isn't empty, and it may" \
+        "not be this kit's: $origin. Nothing was changed. If this kit had another KIT_PROJECT_NAME, use" \
+        "that name below." \
         "To delete the data of '$candidate' anyway, name it and run again:" \
         "KIT_PROJECT_NAME=$candidate ./reset.sh"
 }
@@ -1150,10 +1163,11 @@ kit_check_public_origin() {
         "Set PUBLIC_ORIGIN=$expected in $(_kit_env_file) (or change HTTPS_PORT to match)."
 }
 
-# _kit_ports_differ <var> <port> <other-var> <other-port> -- kit_die if the ports are equal. Port 0 never
-# collides: Docker picks a free port for each.
+# _kit_ports_differ <var> <port> <other-var> <other-port> -- kit_die if the ports are equal. Port 0 and a
+# range (8000-8010) never collide: Docker picks a free port for each.
 _kit_ports_differ() {
-    if [ "$2" = "$4" ] && [ "$2" != 0 ]; then
+    case "$2" in 0 | *-*) return 0 ;; esac
+    if [ "$2" = "$4" ]; then
         kit_die "$1 and $3 are both $2, but each needs its own port. Change one of them in" \
             "$(_kit_env_file) (or the environment). Nothing was started."
     fi
@@ -1195,7 +1209,8 @@ _kit_port_in_use() {
 # still exits 0. Each port is probed at the address it is published on: NGINX's at BIND_ADDRESS
 # (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port at 127.0.0.1, where
 # compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
-# interface is not detected; Compose then reports it.
+# interface is not detected; Compose then reports it. A range (HTTP_PORT=8000-8010) isn't probed: Docker picks
+# a free port from it.
 #
 # Call it after kit_compose_model: the project, the ports and the NGINX address are the ones Compose
 # resolved (exported and interpolated values included), so what is probed is what `up` binds. The
@@ -1216,6 +1231,7 @@ kit_check_ports() {
         rest="${rest#*:}"
         service="${rest%%:*}"
         host="${rest#*:}"
+        [[ "$port" =~ ^[0-9]+-[0-9]+$ ]] && continue
         [[ "$port" =~ ^[0-9]+$ ]] || kit_die "$var must be a port number; Compose resolved '$port'."
         kit_stack_running "$service" "$project" && continue
         if _kit_port_in_use "$host" "$port"; then

@@ -28,10 +28,10 @@ pgAdmin's data -- and every file under .runtime/ except .runtime/.gitkeep: the b
 and any provisioned integration credentials become invalid. .env and the TLS certificate
 (ssl/server.crt, ssl/server.key) are kept. This is also the way to switch DATABASE_ENGINE.
 
-If .env is missing, the project is the one whose containers were started from this folder, and the next
-start creates a new .env. If that doesn't settle it, reset changes nothing, even with --force, and asks
-for the name in KIT_PROJECT_NAME: the default project may belong to another copy of the kit. If there is
-nothing to delete, it says so, changes nothing, and exits with 0.
+If .env is missing, the project is the one whose containers were started from this folder's compose.yml,
+and the next start creates a new .env. If that doesn't settle it, reset changes nothing, even with
+--force, and asks for the name in KIT_PROJECT_NAME: the default project may belong to another copy of
+the kit. If there is nothing to delete, it says so, changes nothing, and exits with 0.
 
 The project is the one Compose resolves from .env and exported variables (KIT_PROJECT_NAME,
 COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then

@@ -69,7 +69,7 @@ Public API (everything else here is a private helper, prefixed with an underscor
                                           show the license link and ask; fatal unless accepted
     Find-KitProjectWithoutEnv            for reset when .env is missing: an object with Project, the project
                                           it may delete, and DefaultProject, the one a new .env would
-                                          have; fatal if the project could be another copy of the kit's
+                                          have; fatal if the project may not be this kit's
     Test-KitProject -Project P           true if P has a container (running or not) or a volume
     Remove-KitEngineVolume -Project P   remove any db-data, mssql-data or pgadmin-data volume of P
                                           left after `down -v`
@@ -632,7 +632,7 @@ function Stop-KitComposeConfigError {
 #   Project              the top-level name (the Compose project)
 #   Engine               AppSettings__Datastore of the config service
 #   Template             DATABASE_TEMPLATE of the init-template service
-#   DbPort               the db service's published host port
+#   DbPort               the db service's published host port, or range (5435-5440)
 #   DbImage              the db service's image (POSTGRES_IMAGE on PostgreSQL)
 #   HttpsPort            nginx's published host port for 443 (HTTPS_PORT)
 #   HttpPort             nginx's published host port for 80 (HTTP_PORT)
@@ -732,7 +732,7 @@ function Get-KitComposeModel {
             "'$($result.Template)'. Fix it in .env (or the environment) and run again.")
     }
     $portVar = if ($result.Engine -ceq 'mssql') { 'MSSQL_PORT' } else { 'POSTGRES_PORT' }
-    if ($result.DbPort -notmatch '^[0-9]+$') {
+    if ($result.DbPort -notmatch '^[0-9]+(-[0-9]+)?$') {
         Stop-KitWithError "$portVar must be a port number; Compose resolved '$($result.DbPort)'."
     }
     return $result
@@ -922,11 +922,14 @@ function Confirm-KitSqlServerLicense {
 # uses, and the default name in .env.example can belong to another copy of the kit on this host, whose data
 # reset must never delete. So returns as Project, in this order:
 #   - the project named by KIT_PROJECT_NAME or COMPOSE_PROJECT_NAME set in this session: the user chose it;
-#   - the one project whose containers were started from this folder, which Compose records on each container;
+#   - the one project with containers started from this folder's compose.yml. Compose records the folder and
+#     the Compose files on each container. The folder alone proves nothing: a participant can run another
+#     Compose file from it, which is a project of its own;
 #   - the default project, if it has no container and no volume, so that there is nothing to delete.
-# Anything else is fatal, -Force or not: containers of several projects from this folder, a project that also
-# has containers from another folder, or a default project with data and nothing to show whose it is. A folder
-# that can't be matched (moved, or reached through a link) ends there too, never in a deletion.
+# Anything else is fatal, -Force or not: this compose.yml's containers in several projects, a project that
+# also has containers from anywhere else, or a default project that isn't empty and that nothing shows to be
+# this kit's. A folder that can't be matched (moved, or reached through a link) ends there too, never in a
+# deletion.
 # DefaultProject is the project of the .env that start would create. kit_find_project_without_env in lib.sh
 # does the same.
 function Find-KitProjectWithoutEnv {
@@ -935,47 +938,55 @@ function Find-KitProjectWithoutEnv {
     if ($env:KIT_PROJECT_NAME -or $env:COMPOSE_PROJECT_NAME) { return $result }
 
     # Backquotes inside the template, because PowerShell before 7.3 drops double quotes on the way to docker.
-    $format = '{{.Label `com.docker.compose.project`}}\t{{.Label `com.docker.compose.project.working_dir`}}'
+    $format = '{{.Label `com.docker.compose.project`}}\t' +
+        '{{.Label `com.docker.compose.project.working_dir`}}\t' +
+        '{{.Label `com.docker.compose.project.config_files`}}'
     $lines = & docker ps -a --filter 'label=com.docker.compose.project.working_dir' --format $format 2>$null
     if ($LASTEXITCODE -ne 0) {
         Stop-KitWithError ('Could not list the Docker containers. Check that Docker is running, then try ' +
             'again. Nothing was changed.')
     }
+    $composeFile = Join-Path $script:KitDir 'compose.yml'
+    # Windows ignores the letter case of a path; elsewhere it counts.
+    $comparison = [StringComparison]::Ordinal
+    if ($IsWindows) { $comparison = [StringComparison]::OrdinalIgnoreCase }
     $containers = @($lines | Where-Object { $_ } | ForEach-Object {
-            $name, $folder = "$_" -split "`t", 2
-            # Windows ignores the letter case of a path; elsewhere it counts.
-            $isHere = if ($IsWindows) { $folder -ieq $script:KitDir } else { $folder -ceq $script:KitDir }
-            [pscustomobject]@{ Project = $name; Folder = $folder; IsHere = $isHere }
+            $name, $folder, $files = "$_" -split "`t", 3
+            # The files are a comma-separated list: a compose.override.yml, for example, adds an entry.
+            $isOurs = [string]::Equals($folder, $script:KitDir, $comparison) -and
+                ",$files,".Contains(",$composeFile,", $comparison)
+            $source = if ($files) { $files } else { $folder }
+            [pscustomobject]@{ Project = $name; Source = $source; IsOurs = $isOurs }
         })
-    $found = @($containers | Where-Object { $_.IsHere } | ForEach-Object { $_.Project } |
+    $found = @($containers | Where-Object { $_.IsOurs } | ForEach-Object { $_.Project } |
             Select-Object -Unique)
     $candidate = if ($found.Count -gt 0) { $found[0] } else { $result.Project }
-    $elsewhere = @($containers | Where-Object { $_.Project -ceq $candidate -and -not $_.IsHere } |
-            ForEach-Object { $_.Folder } | Select-Object -Unique) -join ', '
+    $others = @($containers | Where-Object { $_.Project -ceq $candidate -and -not $_.IsOurs })
+    $elsewhere = @($others | ForEach-Object { $_.Source } | Select-Object -Unique) -join ', '
     $rerun = "`$env:KIT_PROJECT_NAME = '$candidate'; ./reset.ps1; Remove-Item Env:KIT_PROJECT_NAME"
 
     if ($found.Count -gt 1) {
-        Stop-KitWithError ('There is no .env, and the containers started from this folder belong to ' +
-            "several Compose projects: $($found -join ' '). Nothing was changed. Name the one to delete " +
-            "and run again, for example: $rerun")
+        Stop-KitWithError ("There is no .env, and the containers started from this folder's compose.yml " +
+            "belong to several Compose projects: $($found -join ' '). Nothing was changed. Name the one to " +
+            "delete and run again, for example: $rerun")
     }
     if ($found.Count -eq 1) {
-        if ($elsewhere) {
+        if ($others.Count -gt 0) {
             Stop-KitWithError ("There is no .env, and Compose project '$candidate' has containers started " +
-                "from this folder and from another one ($elsewhere), so its data may belong to another " +
-                'copy of the kit. Nothing was changed. To delete it anyway, name the project and run ' +
-                "again: $rerun")
+                "from this folder's compose.yml and others that were not ($elsewhere), so its data may " +
+                "not be only this kit's. Nothing was changed. To delete it anyway, name the project and " +
+                "run again: $rerun")
         }
         $result.Project = $candidate
         return $result
     }
     $volumes = @(Get-KitExistingVolumes -Project $candidate)
-    if (-not $elsewhere -and $volumes.Count -eq 0) { return $result }
-    $origin = if ($elsewhere) { "its containers were started from $elsewhere" }
+    if ($others.Count -eq 0 -and $volumes.Count -eq 0) { return $result }
+    $origin = if ($others.Count -gt 0) { "its containers were started from $elsewhere" }
     else { 'it has no containers that show where it came from' }
     Stop-KitWithError ('There is no .env to say which Compose project this kit uses, and no container was ' +
-        "started from this folder ($script:KitDir). The default project, '$candidate', has data that may " +
-        "belong to another copy of the kit: $origin. Nothing was changed. If this kit had another " +
+        "started from this folder's compose.yml ($script:KitDir). The default project, '$candidate', " +
+        "isn't empty, and it may not be this kit's: $origin. Nothing was changed. If this kit had another " +
         "KIT_PROJECT_NAME, use that name below. To delete the data of '$candidate' anyway, name it and run " +
         "again: $rerun")
 }
@@ -1190,7 +1201,8 @@ function Assert-KitPublicOrigin {
 # Assert-KitPortsFree can't see that, because neither is in use yet, and Docker refuses the second one only
 # during `up`. NGINX publishes HTTPS_PORT and HTTP_PORT on one address, so those two always collide. The
 # database port is on 127.0.0.1, so it collides with them only when NGINX is there too or on 0.0.0.0; Docker
-# accepts the same port on 127.0.0.2, :: or ::1. Port 0 never collides: Docker picks a free port for each.
+# accepts the same port on 127.0.0.2, :: or ::1. Port 0 and a range (8000-8010) never collide: Docker picks a
+# free port for each.
 function Assert-KitPortsDistinct {
     param([Parameter(Mandatory)] $Model)
     $https = @{ Name = 'HTTPS_PORT'; Port = "$($Model.HttpsPort)" }
@@ -1204,7 +1216,7 @@ function Assert-KitPortsDistinct {
     }
     foreach ($pair in $pairs) {
         $port = $pair.A.Port
-        if ($port -ceq $pair.B.Port -and $port -cne '0') {
+        if ($port -ceq $pair.B.Port -and $port -cne '0' -and $port -notmatch '-') {
             Stop-KitWithError ("$($pair.A.Name) and $($pair.B.Name) are both $port, but each needs its own " +
                 "port. Change one of them in $(Get-KitEnvFile) (or the environment). Nothing was started.")
         }
@@ -1237,7 +1249,8 @@ function Test-KitPortInUse {
 # still exits 0. Each port is probed at the address it is published on: NGINX's at BIND_ADDRESS
 # (127.0.0.1 when that is 0.0.0.0, :: or empty), and the database port at 127.0.0.1, where
 # compose.db-*.yml always publish it, whatever BIND_ADDRESS is. A listener bound only to some other
-# interface is not detected; Compose then reports it.
+# interface is not detected; Compose then reports it. A range (HTTP_PORT=8000-8010) isn't probed: Docker picks
+# a free port from it.
 #
 # The project, the ports and the NGINX address come from -Model (Get-KitComposeModel), as Compose
 # resolved them (session and interpolated values included), so what is probed is what `up` binds. The
@@ -1255,6 +1268,7 @@ function Assert-KitPortsFree {
     $conflicts = @()
     foreach ($check in $checks) {
         $port = $check.Port
+        if ($port -match '^[0-9]+-[0-9]+$') { continue }
         if ($port -notmatch '^[0-9]+$') {
             Stop-KitWithError "$($check.Name) must be a port number; Compose resolved '$port'."
         }
