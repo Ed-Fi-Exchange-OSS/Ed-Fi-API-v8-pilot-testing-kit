@@ -1,27 +1,44 @@
 # Troubleshooting
 
 Companion to the [main README](../README.md). Covers port conflicts, certificate trust failures,
-startup timeouts and failures, volume reset, switching templates, and bootstrapping failures.
+startup timeouts and failures, SQL Server, volume reset, switching templates, bootstrapping
+failures, and updating an existing kit.
 
 ## Port conflicts
 
-The kit binds `HTTP_PORT` (default `80`), `HTTPS_PORT` (default `443`), and `POSTGRES_PORT`
-(default `5435`) on `BIND_ADDRESS` (default `127.0.0.1`). If one of those is already in use on your
-host, Compose will fail to bring up `nginx` or `db`. Change the conflicting value(s) in `.env` before
-starting -- or before re-running `start` if you already have a `.env` -- and start again. No other
-host port is published by this kit.
+The kit binds `HTTP_PORT` (default `80`) and `HTTPS_PORT` (default `443`) on `BIND_ADDRESS` (default
+`127.0.0.1`), and the database port on `127.0.0.1` only, whatever `BIND_ADDRESS` is: `POSTGRES_PORT`
+(default `5435`) on PostgreSQL, or `MSSQL_PORT` (default `1435`) on SQL Server. If one of those is
+already in use on your host, Compose will fail to bring up `nginx` or `db`. Change the conflicting
+value(s) in `.env` before starting -- or before re-running `start` if you already have a `.env` --
+and repeat your `start` command, with its options. No other host port is published by this kit.
 
-`start` checks these three ports before it runs Compose. If something is already accepting
-connections on one, it stops without starting anything and names the variable(s) to change. It skips
-the check for a port the kit's own running `nginx` or `db` holds, so re-running `start` on a running
-stack still works. The check only sees listeners reachable at `BIND_ADDRESS`; a conflict it misses
-still surfaces as Compose's bind error.
+`start` checks these three ports before it runs Compose, each at the address it binds: the NGINX
+ports at `BIND_ADDRESS` (at `127.0.0.1` when that is `0.0.0.0`), and the database port at
+`127.0.0.1`. If something is already accepting connections on one, it stops without starting
+anything and names the variable(s) to change, with the address. It skips the check for a port the
+kit's own running `nginx` or `db` holds, so re-running `start` on a running stack still works. If you
+change a port while the kit is running, the new one is checked. A listener bound only to some other
+address isn't seen; a conflict the check misses still surfaces as Compose's bind error.
+
+`start` writes `--database-engine` and `--template` to `.env` only after all of its checks pass. If it stops
+before that, its last line is the command to repeat. A plain `start` would use the engine and template
+already in `.env`: in a new one, PostgreSQL and the minimal template.
+
+`start` also stops, naming both variables, if you gave two of these ports the same number on the same
+address. The database port shares an address with the NGINX ports when `BIND_ADDRESS` is `127.0.0.1` or
+`0.0.0.0`.
 
 Changing `HTTPS_PORT` also requires changing `PUBLIC_ORIGIN`, because the printed URLs, the saved
 credential files (token URL, `apiBaseUrl`, and `dataApiBaseUrl`), and the CORS origins are all built from
 `PUBLIC_ORIGIN`. For example, with `HTTPS_PORT=8443` set `PUBLIC_ORIGIN=https://localhost:8443`; with
 the default `443`, leave the port off (or write `:443`). `start` stops with an error that names the
 exact value to set if the two disagree.
+
+If you change them on a kit that has already run, the next `start` updates the URLs in
+`.runtime/bootstrap-credentials.json` and keeps its key and secret. It doesn't change the files that
+`new-credential` wrote in `.runtime/credentials/`: edit `tokenUrl`, `apiBaseUrl` and `dataApiBaseUrl` in
+them, or create a new credential. Their keys and secrets still work.
 
 ## Certificate trust failures
 
@@ -111,7 +128,80 @@ if one is invalid.
 
 The first `up` on a clean host also builds the `tools` image (a locally built image used by every
 one-shot init step) and, on `DATABASE_TEMPLATE=populated`, loads the sample data set -- budget
-several minutes for a clean first start before concluding something has hung.
+several minutes for a clean first start before concluding something has hung. On SQL Server, the
+first `up` also downloads the SQL Server base image and builds the database image from it.
+
+## SQL Server
+
+These apply only with `DATABASE_ENGINE=mssql`; see
+[Use SQL Server instead of PostgreSQL](../README.md#use-sql-server-instead-of-postgresql).
+
+- **`start` stops at the license question.** Every SQL Server start asks
+  `Do you accept the SQL Server license terms? [y/N]`, and anything but `y` or `yes` stops it with
+  `The SQL Server license terms were not accepted. Nothing was started.` With no terminal to ask
+  (a script, CI, or redirected input), it stops with `No terminal to ask whether you accept the SQL
+  Server license terms`. Pass `--accept-sql-server-eula` (Bash) or `-AcceptSqlServerEula`
+  (PowerShell) to accept without the question. `reset` with `--start` takes the same option and
+  passes it on; see [Volume reset](#volume-reset).
+- **`start` says `MSSQL_BASE_IMAGE is empty`, `SQLCMD_VERSION or SQLCMD_SHA256 is empty`, or
+  `MSSQL_SA_PASSWORD is empty`.** Your `.env` predates the SQL Server option. Copy into `.env` the
+  SQL Server section of `.env.example` and the `SQLCMD_VERSION` and `SQLCMD_SHA256` lines from its
+  "Pinned images and tools" section. Set your own `MSSQL_SA_PASSWORD`: 8 to 128 characters, from
+  three of uppercase, lowercase, digits, and symbols, within the limits in the next item.
+- **`start` says a value in `.env` `has a '$' followed by a name that isn't set`.** Compose reads
+  `$NAME` in `.env` as a variable, so a password such as `abc$Def1` would silently become `abc`. Write
+  each literal `$` as `$$`. Look first at `MSSQL_SA_PASSWORD`; any other value in `.env` can cause it
+  too. The message leaves the name out because it can be part of a password.
+- **`start` says `MSSQL_SA_PASSWORD can't be used`.** The kit accepts only plain ASCII characters in
+  the `sa` password: no accented letters or emoji. This is the kit's own restriction. SQL Server
+  accepts some of those passwords, but the kit's scripts can't check them reliably before a reset
+  deletes your data. The kit also puts the password into SQL Server connection strings, which can't
+  carry a semicolon, a quote, or a control character, a leading `=`, or a leading or trailing space.
+  Choose a value without any of these in `.env`. If SQL Server has already initialized its database
+  with the old value, also run `./reset.sh`, which deletes the kit's data (SQL Server keeps the
+  password it was first given).
+- **`start` says `MSSQL_SA_PASSWORD doesn't meet SQL Server's rules`.** SQL Server refuses an `sa`
+  password with fewer than 8 or more than 128 characters, or without three of uppercase, lowercase,
+  digits, and symbols. Choose another one in `.env`.
+- **`start` says `MSSQL_DB_NAME must be 1-123 letters (A-Z, a-z), digits or underscores, and not a name
+  SQL Server reserves`.** Rename the database in `.env`, for example `pilot_2027` instead of
+  `pilot-2027`. The reserved names, in any letter case, are SQL Server's system databases (`master`,
+  `model`, `msdb`, `tempdb`, and `mssqlsystemresource`) and Windows device names such as `con` and
+  `aux`. A longer name that contains one, such as `master_data`, is fine.
+- **`start` says the project `already holds a PostgreSQL database` (or `a SQL Server database`).**
+  You selected one engine while the other engine's database still exists. Switching engines needs a
+  reset, which deletes all of the kit's data: run `./reset.sh`, then start with the engine you want.
+  To keep your data instead, set `DATABASE_ENGINE` back in `.env` (or unset an exported one).
+- **`MSSQL_PORT` is in use.** The default is `1435`, not SQL Server's usual `1433`, so a SQL Server
+  you already run is unlikely to collide. If something holds it anyway, set `MSSQL_PORT` to a free
+  port in `.env` and repeat your `start` command, with its options (see [Port conflicts](#port-conflicts)).
+- **The database image doesn't build.** The build downloads `MSSQL_BASE_IMAGE` from
+  `mcr.microsoft.com`; a network that blocks it fails the build with a pull error. To retry the
+  build alone, run `docker compose build db` (with `DATABASE_ENGINE=mssql` in `.env`).
+- **`start` says `SQL Server needs an amd64 host`.** SQL Server isn't supported on arm64 hosts (for
+  example Apple Silicon): Microsoft publishes its container image for amd64 only. Use PostgreSQL on
+  that machine.
+- **The `db` service never becomes healthy.** `db` is healthy only once SQL Server is running and the
+  database `MSSQL_DB_NAME` is online with snapshot isolation on. `start` waits about 6 minutes for that
+  before it fails. Read its log:
+
+  ```shell
+  docker compose logs db
+  ```
+
+  The kit's own lines start with `[kit-sqlserver]`, and a successful start ends with
+  `database edfi_datamanagementservice is ready (ONLINE, READ_COMMITTED_SNAPSHOT ON,
+  ALLOW_SNAPSHOT_ISOLATION ON)`. Common causes:
+  - **Memory.** SQL Server needs at least 2048 MB. Keep `MSSQL_MEMORY_LIMIT_MB` at `2048` or more
+    (default `4096`), and give Docker Desktop (or the WSL 2 VM) comfortably more than that.
+  - **The license wasn't accepted for this container.** SQL Server's log says the license (EULA)
+    must be accepted. That happens when a raw `docker compose up` created or recreated `db` without
+    `MSSQL_ACCEPT_EULA=Y` in its environment; run `./start.sh` (or `.\start.ps1`) instead, which asks.
+  - **The `sa` password.** SQL Server rejects a `MSSQL_SA_PASSWORD` that doesn't meet its
+    complexity rules, and its log says so. It also sets the password only the first time it
+    initializes its volume, so changing `MSSQL_SA_PASSWORD` in `.env` later makes the kit's logins
+    fail. In either case, fix the value in `.env`, run `./reset.sh` (which deletes the kit's data),
+    and start again.
 
 ## Token requests return HTTP 429
 
@@ -133,12 +223,47 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh            # prompts for confirmation, shows exactly what will be removed
 ./reset.sh --force     # skips the prompt (for scripts and CI)
 ./reset.sh --force --start   # reset, then start again immediately
+./reset.sh --force --start --accept-sql-server-eula   # the same on SQL Server, with no terminal
 ```
 
-It removes the database volume, the ApiSchema volume, the Data Standard download cache, PGAdmin's
-data volume, and every file under `.runtime/` except `.gitkeep` (so the bootstrap credential and any
-credentials you provisioned with `new-credential` stop working). It keeps `.env` and the TLS
-certificate -- only data, not configuration, is destroyed.
+Reset also changes nothing, even with `--force`, unless the project name is written out in full, as in
+`KIT_PROJECT_NAME=edfi-pilot-second`. It refuses a name that is empty or uses a variable, because what is
+left of it can be another copy of the kit on the same host: with `KIT_PROJECT_NAME=edfi-pilot$SUFFIX` and no
+value in `SUFFIX`, Compose resolves `edfi-pilot`. It refuses even if the variable has a value. Write the
+full name in `.env`, without a `$`, or name the project for one run:
+
+```bash
+KIT_PROJECT_NAME=edfi-pilot-second ./reset.sh
+```
+
+```powershell
+$env:KIT_PROJECT_NAME = 'edfi-pilot-second'; ./reset.ps1; Remove-Item Env:KIT_PROJECT_NAME
+```
+
+Use the name that the kit was started with. `docker compose ls -a` lists the projects on this host. If
+`.env` sets `COMPOSE_PROJECT_NAME`, Compose uses that one instead, so write it out in full too, or remove
+it.
+
+If the full name is already in `.env`, something in your shell replaces it: an empty `KIT_PROJECT_NAME` or
+`COMPOSE_PROJECT_NAME`, or `COMPOSE_DISABLE_ENV_FILE` or `COMPOSE_ENV_FILES`, which keep Compose from reading
+`.env`. Remove it with `unset NAME`, or `Remove-Item Env:NAME` in PowerShell, where `$env:NAME = ''` can leave
+the variable empty instead of removing it.
+
+With `--start`, reset first makes some of start's checks on the configuration, and stops before
+deleting anything if one fails. It refuses a `DATABASE_ENGINE` that is exported (or, in PowerShell,
+set in the session) but empty, an `HTTPS_PORT` that `PUBLIC_ORIGIN` doesn't match, and two of the kit's
+ports set to the same number on the same address (see [Port conflicts](#port-conflicts)), all as Compose
+resolves them, exported values included. On SQL Server it also checks the SQL Server settings, and with
+no terminal attached it needs `--accept-sql-server-eula` (PowerShell: `-AcceptSqlServerEula`), which it
+passes on to start. That option is accepted only together with `--start`. Start's other checks, such as
+a port another program holds or a pre-18 `POSTGRES_IMAGE`, still run only after the reset, when start
+runs.
+
+It removes the database volume (PostgreSQL's or SQL Server's), the ApiSchema volume, the Data
+Standard download cache, PGAdmin's data volume, and every file under `.runtime/` except `.gitkeep`
+(so the bootstrap credential and any credentials you provisioned with `new-credential` stop
+working). It keeps `.env` and the TLS certificate -- only data, not configuration, is destroyed.
+Reset is also how you switch between PostgreSQL and SQL Server.
 
 ## Switching templates
 
@@ -190,8 +315,50 @@ fixed:
 ```
 
 This requires the stack to already be running (`./start.sh` first) -- otherwise it fails fast with
-a message telling you to start the stack first, rather than letting `docker compose run` silently
-bring up every dependency on its own.
+a message telling you to start the stack first. It runs only the bootstrap step and leaves every other
+container as it is; to rerun the other initialization steps too, run `start` again.
+
+## Updating an existing kit
+
+What happens when you pull a newer version of this kit into a folder where it already runs:
+
+- **Your `.env` is kept as it is.** Nothing rewrites it. `start` lists any variables that are new in
+  `.env.example`, with their defaults (secret values aren't shown); add one to your `.env` only to
+  change it.
+- **Your data is kept.** Steps that run only when a database is first initialized, such as loading
+  the template and seeding school years, don't run again.
+- **When a kit version moves to new Ed-Fi API images,** your `.env` still pins the old ones. To move
+  to the new ones, which deletes all of the kit's data:
+  1. Reset: `./reset.sh` (or `.\reset.ps1`). It comes first, because `start` won't create a new
+     `.env` while the old data exists.
+  2. Delete `.env`, after noting any settings you changed (for example ports).
+  3. Start, with the same `--database-engine` and `--template` options as before. It writes a fresh
+     `.env` with new secrets. If a port you had changed is taken, start stops before running
+     anything: set it in the new `.env` and repeat the same command, with its options.
+
+**This version** (the SQL Server option, still on Ed-Fi API 8.1.0) keeps the same images, so your
+`.env` and data keep working on PostgreSQL, and a running API needs no step. Before you use
+`new-credential`, `smoke-test` or `bootstrap` again, run `start` once; it keeps your data. These
+scripts use a local tools image that has a new name in this version. Until it is built,
+`new-credential` and `smoke-test` stop with `has not been built yet: run start first`, and `bootstrap`
+fails with Docker's `No such image`. (To build only that image: `docker compose build init-identity`.)
+
+This version needs Docker Compose 2.22 or later, on PostgreSQL too; earlier versions of the kit accepted
+2.20. Check `docker compose version` before you pull, and update Docker Desktop or the Compose plugin
+if yours is older. Until you do, every script stops with `is too old`, including `stop` and `reset`.
+
+Two things need a reset, which deletes all of the kit's data:
+
+- **School years through 2050.** Kits set up before this version seeded school years only through
+  2037. Reset and start again to get 1991-2050. Until you do, the smoke test fails its
+  `school-year-2050` step and exits non-zero. That means only that the year is missing, not that the
+  API is broken.
+- **Using SQL Server.** Reset, then either delete `.env` and run `./start.sh --database-engine mssql`
+  (PowerShell: `.\start.ps1 -DatabaseEngine mssql`) for a fresh `.env` with every new setting, or keep
+  your `.env` and first copy into it the SQL Server section and the `SQLCMD_VERSION` and
+  `SQLCMD_SHA256` lines from `.env.example`, with your own `MSSQL_SA_PASSWORD` (see
+  [SQL Server](#sql-server) for the characters it can't contain). Without them, start (or the tools
+  image build) stops and names what's missing.
 
 ## Upgrading from 8.1.0-beta1
 
@@ -201,7 +368,8 @@ over. This deletes all Ed-Fi API v8 and Configuration Service data in the kit.
 
 1. **Delete `.env`.** It still pins beta1 images (including `DMS_IMAGE`) and uses the old `CMS_*`
    variable names, and `reset` keeps `.env`. Nothing in it is worth keeping: the reset below removes
-   every volume, so regenerating the secrets is safe.
+   every volume, so regenerating the secrets is safe. If you had changed `KIT_PROJECT_NAME` or the
+   ports, for example to run two copies of the kit, note them first.
 
    ```shell
    # Bash
@@ -211,8 +379,9 @@ over. This deletes all Ed-Fi API v8 and Configuration Service data in the kit.
    Remove-Item .env
    ```
 
-2. **Reset.** `reset` creates a new `.env` when one is missing, then removes the containers and
-   volumes:
+2. **Reset.** This removes the containers and volumes of the kit in this folder. With no `.env`, `reset`
+   finds them by the Compose file they were started from, this folder's `compose.yml`, and leaves other
+   Compose projects alone; the next `start` creates your new `.env`:
 
    ```shell
    # Bash
@@ -222,6 +391,11 @@ over. This deletes all Ed-Fi API v8 and Configuration Service data in the kit.
    .\reset.ps1 -Force
    ```
 
+   If no container was started from this folder's `compose.yml` (you removed them, or moved or
+   re-downloaded the kit), `reset` can't tell this kit's data from another copy's. It then changes
+   nothing and shows how to name the project to delete. If it says `Nothing was deleted`, it found no
+   data under that name: if you had changed `KIT_PROJECT_NAME`, your old data is still there under the
+   other one.
 3. **Delete `http/.env`** if you created one for the REST Client files. Copy `http/.env.example` again
    after the new stack is running.
 4. **Continue with Setup.** Follow [Setup](../README.md#setup) from the start.

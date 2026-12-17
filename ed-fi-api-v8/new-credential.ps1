@@ -134,9 +134,23 @@ try {
         exit 1
     }
 
-    docker image inspect edfi-pilot-tools:local *> $null
+    # The tools image tag depends on DATABASE_ENGINE, so take the one Compose resolves for the tools
+    # service. The resolved configuration holds secrets: only the image name is kept.
+    $toolsImage = ''
+    $toolsConfig = docker compose --profile tools config tools --format json 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $toolsService = ($toolsConfig -join "`n" | ConvertFrom-Json -AsHashtable).services['tools']
+        if ($null -ne $toolsService -and $toolsService.Contains('image')) { $toolsImage = "$($toolsService['image'])" }
+    }
+    $toolsConfig = $null
+    $toolsService = $null
+    if (-not $toolsImage) {
+        Write-Error 'Could not resolve the kit configuration (docker compose config failed); check .env.'
+        exit 1
+    }
+    docker image inspect $toolsImage *> $null
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "The tools image (edfi-pilot-tools:local) has not been built yet: run start first."
+        Write-Error "The tools image ($toolsImage) has not been built yet: run start first."
         exit 1
     }
 
@@ -152,7 +166,10 @@ try {
     }
 
     # Pass the kit folder's host path so the container can print an absolute "Saved to:" path.
-    docker compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$ScriptDir" tools sh /init/new-credential.sh @containerArgs
+    # --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+    # of a password.
+    docker --log-level error compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$ScriptDir" `
+        tools sh /init/new-credential.sh @containerArgs
     exit $LASTEXITCODE
 }
 finally {

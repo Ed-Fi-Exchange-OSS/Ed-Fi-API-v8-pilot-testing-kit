@@ -12,6 +12,10 @@
 #   /opt/bulkloadclient/EdFi.BulkLoadClient.Console.dll EdFi.Suite3.BulkLoadClient.Console
 #   /usr/local/bin/bulkloadclient                       wrapper: dotnet .../EdFi.BulkLoadClient.Console.dll "$@"
 #   curl, jq, psql (postgresql-client), openssl, unzip, ca-certificates
+#   /usr/local/bin/sqlcmd                               go-sqlcmd, only when DATABASE_ENGINE=mssql
+#
+# DATABASE_ENGINE (postgresql or mssql) selects the variant: a PostgreSQL build downloads nothing
+# for SQL Server.
 #
 # Every default below is a pin. See README.md in this directory for provenance and how to bump.
 
@@ -27,9 +31,14 @@ FROM ${DOTNET_SDK_IMAGE} AS build
 # https://pkgs.dev.azure.com/ed-fi-alliance/Ed-Fi-Alliance-OSS/_packaging/EdFi/nuget/v3/index.json
 ARG EDFI_NUGET_FLAT_BASE=https://pkgs.dev.azure.com/ed-fi-alliance/Ed-Fi-Alliance-OSS/_packaging/EdFi/nuget/v3/flat2
 ARG SCHEMATOOLS_VERSION=8.1.0
-ARG SCHEMATOOLS_SHA256=30e61643c5a27b74d19e82931ec409c659ffd5b86fcbd9c049a0aa5f558cc059
+ARG SCHEMATOOLS_SHA256=ad5a45b13f6fe97e01f378b0363c4ec2a62255f06048dfb8c802cfd1f1bc3e0c
 ARG BULKLOADCLIENT_VERSION=7.3.20162
 ARG BULKLOADCLIENT_SHA256=8149171a717297314a1b3429f59ca67259df9d458f8537fa6fa8d9170cf6390c
+ARG DATABASE_ENGINE=postgresql
+# go-sqlcmd (MIT): no defaults, so a SQL Server build with no pins fails instead of guessing.
+ARG SQLCMD_VERSION=
+ARG SQLCMD_SHA256=
+ARG SQLCMD_RELEASES=https://github.com/microsoft/go-sqlcmd/releases
 
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1 \
@@ -76,6 +85,35 @@ RUN dotnet tool install edfi.api.schematools \
     && sed -i 's|<file value="logfile.txt" />|<file value="/work/logfile.txt" />|' /opt/bulkloadclient/log4net.config \
     && grep -q '<file value="/work/logfile.txt" />' /opt/bulkloadclient/log4net.config
 
+# go-sqlcmd, for SQL Server builds only: the release archive is checked against its pinned SHA-256
+# like the packages above, then only the static sqlcmd binary and its third-party notices are kept.
+# They're staged under /opt/sqlcmd-root in their final layout, which the final stage copies onto /;
+# on a PostgreSQL build that tree is empty, so the copy adds nothing.
+# hadolint ignore=DL3008
+RUN mkdir -p /opt/sqlcmd-root; \
+    case "$DATABASE_ENGINE" in \
+        postgresql) echo "DATABASE_ENGINE=postgresql: skipping sqlcmd" ;; \
+        mssql) \
+            if [ -z "$SQLCMD_VERSION" ] || [ -z "$SQLCMD_SHA256" ]; then \
+                echo "ERROR: a SQL Server tools build needs SQLCMD_VERSION and SQLCMD_SHA256;" \
+                    "copy both from .env.example into .env" >&2; \
+                exit 1; \
+            fi; \
+            apt-get update; \
+            apt-get install -y --no-install-recommends bzip2; \
+            rm -rf /var/lib/apt/lists/*; \
+            curl -fsSL --retry 3 --retry-connrefused -o sqlcmd.tar.bz2 \
+                "${SQLCMD_RELEASES}/download/v${SQLCMD_VERSION}/sqlcmd-linux-amd64.tar.bz2"; \
+            echo "${SQLCMD_SHA256}  sqlcmd.tar.bz2" | sha256sum --check --strict -; \
+            mkdir -p /tmp/sqlcmd /opt/sqlcmd-root/usr/local/bin /opt/sqlcmd-root/usr/share/doc/go-sqlcmd; \
+            tar -xjf sqlcmd.tar.bz2 -C /tmp/sqlcmd sqlcmd NOTICE.md; \
+            install -m 0755 /tmp/sqlcmd/sqlcmd /opt/sqlcmd-root/usr/local/bin/sqlcmd; \
+            install -m 0644 /tmp/sqlcmd/NOTICE.md /opt/sqlcmd-root/usr/share/doc/go-sqlcmd/NOTICE.md; \
+            rm -rf sqlcmd.tar.bz2 /tmp/sqlcmd ;; \
+        *) echo "ERROR: DATABASE_ENGINE must be postgresql or mssql (got '${DATABASE_ENGINE}')" >&2; \
+            exit 1 ;; \
+    esac
+
 # ---------------------------------------------------------------------------------------------
 # Stage 2: runtime image. Both tools target net10.0 and need only Microsoft.NETCore.App (see their
 # *.runtimeconfig.json), so the smaller dotnet/runtime image is sufficient; no SDK or ASP.NET.
@@ -85,6 +123,7 @@ FROM ${DOTNET_RUNTIME_IMAGE} AS final
 ARG DOTNET_RUNTIME_IMAGE
 ARG SCHEMATOOLS_VERSION=8.1.0
 ARG BULKLOADCLIENT_VERSION=7.3.20162
+ARG DATABASE_ENGINE=postgresql
 
 LABEL org.opencontainers.image.title="Ed-Fi pilot kit tools" \
       org.opencontainers.image.description="One-shot init tooling for the Ed-Fi API v8 pilot kit: EdFi.Api.SchemaTools, BulkLoadClient, curl, jq, psql, openssl." \
@@ -93,7 +132,8 @@ LABEL org.opencontainers.image.title="Ed-Fi pilot kit tools" \
       org.opencontainers.image.source="https://github.com/Ed-Fi-Exchange-OSS/Ed-Fi-API-v8-pilot-testing-kit" \
       org.opencontainers.image.base.name="${DOTNET_RUNTIME_IMAGE}" \
       org.ed-fi.kit.schematools.version="${SCHEMATOOLS_VERSION}" \
-      org.ed-fi.kit.bulkloadclient.version="${BULKLOADCLIENT_VERSION}"
+      org.ed-fi.kit.bulkloadclient.version="${BULKLOADCLIENT_VERSION}" \
+      org.ed-fi.kit.database-engine="${DATABASE_ENGINE}"
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
@@ -114,6 +154,7 @@ RUN apt-get update \
 COPY --from=build /opt/tools /opt/tools
 COPY --from=build /opt/bulkloadclient /opt/bulkloadclient
 COPY --chmod=0755 bulkloadclient.sh /usr/local/bin/bulkloadclient
+COPY --from=build /opt/sqlcmd-root/ /
 
 ENV PATH="/opt/tools:${PATH}" \
     DOTNET_ROOT=/usr/share/dotnet \
@@ -127,13 +168,16 @@ ENV PATH="/opt/tools:${PATH}" \
 # data-standard-cache volumes writable.
 RUN install -d -o 1654 -g 1654 /work /app/ApiSchema /cache
 
-# Build-time smoke check: proves both tools start on this runtime image (not just on the SDK). It runs
-# as root, so remove the log file it creates; otherwise the non-root user couldn't overwrite it.
+# Build-time smoke check: proves both tools start on this runtime image (not just on the SDK), and
+# that sqlcmd is present exactly when the variant is SQL Server. It runs as root, so remove the log
+# file it creates; otherwise the non-root user couldn't overwrite it.
 RUN api-schema-tools --version \
     && bulkloadclient --version \
     && psql --version \
     && jq --version \
     && unzip -v > /dev/null \
+    && if [ "$DATABASE_ENGINE" = mssql ]; then sqlcmd --version; \
+       elif command -v sqlcmd; then echo "ERROR: sqlcmd in a PostgreSQL build" >&2; exit 1; fi \
     && rm -f /work/logfile.txt
 
 WORKDIR /work

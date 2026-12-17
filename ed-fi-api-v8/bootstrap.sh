@@ -23,10 +23,11 @@ usage() {
 Usage: ./bootstrap.sh [--help]
 
 Reruns bootstrapping (the bootstrap credential and the baseline education organization hierarchy)
-against a running stack: docker compose run --rm init-bootstrap.
+against a running stack: docker compose run --rm --no-deps init-bootstrap. Only that step runs; every
+other container is left as it is.
 
-Requires the stack to already be started (./start.sh); `docker compose run` would otherwise start
-every dependency on its own, so this checks first and fails with a clear message instead.
+Requires the stack to already be started (./start.sh). This never starts it: it checks first and fails
+with a clear message instead.
 EOF
 }
 
@@ -49,7 +50,9 @@ kit_require_compose
 kit_stack_running dms ||
     kit_die "the stack is not running. Run ./start.sh first, then ./bootstrap.sh."
 
-kit_compose run --rm init-bootstrap
+# --no-deps: without it, `run` also recreates any dependency whose settings changed. On SQL Server that is
+# db, because start sets MSSQL_ACCEPT_EULA only for its own `up`.
+kit_compose_quiet run --rm --no-deps init-bootstrap
 
 kit_log ""
 kit_log "Bootstrap complete."

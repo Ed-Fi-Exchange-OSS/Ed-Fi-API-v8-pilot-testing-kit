@@ -42,7 +42,7 @@ done
 kit_require_docker
 kit_require_compose
 
-kit_compose stop
+kit_compose_stop
 
 kit_log ""
 kit_log "Stack stopped. Persisted data was kept."

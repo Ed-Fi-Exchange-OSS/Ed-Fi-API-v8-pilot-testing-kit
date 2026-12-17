@@ -20,9 +20,9 @@
     (docker compose run -e).
 
     Exercises the same requests http/smoke.http documents: a token, Discovery, a descriptor read, a
-    write and read-back, offset/limit and cursor paging, a change-query extract, an ETag update plus
-    a stale-ETag 412, a deliberately invalid request, and (on the populated template only) an
-    assessment-style reference write. Prints one PASS/FAIL/SKIP line per step and a summary, and
+    write and read-back, a session in school year 2050, offset/limit and cursor paging, a
+    change-query extract, an ETag update plus a stale-ETag 412, a deliberately invalid request, and
+    (on the populated template only) an assessment-style reference write. Prints one PASS/FAIL/SKIP line per step and a summary, and
     exits non-zero if any step failed.
 
 .PARAMETER CheckEdorgsOnly
@@ -74,14 +74,30 @@ try {
         exit 1
     }
 
-    docker image inspect edfi-pilot-tools:local *> $null
+    # The tools image tag depends on DATABASE_ENGINE, so take the one Compose resolves for the tools
+    # service. The resolved configuration holds secrets: only the image name is kept.
+    $toolsImage = ''
+    $toolsConfig = docker compose --profile tools config tools --format json 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $toolsService = ($toolsConfig -join "`n" | ConvertFrom-Json -AsHashtable).services['tools']
+        if ($null -ne $toolsService -and $toolsService.Contains('image')) { $toolsImage = "$($toolsService['image'])" }
+    }
+    $toolsConfig = $null
+    $toolsService = $null
+    if (-not $toolsImage) {
+        Write-Error 'Could not resolve the kit configuration (docker compose config failed); check .env.'
+        exit 1
+    }
+    docker image inspect $toolsImage *> $null
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "The tools image (edfi-pilot-tools:local) has not been built yet: run start first."
+        Write-Error "The tools image ($toolsImage) has not been built yet: run start first."
         exit 1
     }
 
+    # --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+    # of a password.
     if ($CheckEdorgsOnly) {
-        docker compose run --rm --no-deps --user 0:0 tools sh /init/check-edorgs-http.sh
+        docker --log-level error compose run --rm --no-deps --user 0:0 tools sh /init/check-edorgs-http.sh
         exit $LASTEXITCODE
     }
 
@@ -93,7 +109,7 @@ try {
     }
 
     $debugFlag = if ($DebugCredentials) { '1' } else { '0' }
-    docker compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$debugFlag" tools `
+    docker --log-level error compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$debugFlag" tools `
         sh /init/smoke-test.sh
     exit $LASTEXITCODE
 }

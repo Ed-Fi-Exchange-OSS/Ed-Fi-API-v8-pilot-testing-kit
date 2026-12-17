@@ -165,8 +165,17 @@ if [ ! -f "$SCRIPT_DIR/.env" ]; then
     exit 1
 fi
 
-if ! docker image inspect edfi-pilot-tools:local >/dev/null 2>&1; then
-    echo "The tools image (edfi-pilot-tools:local) has not been built yet: run start first." >&2
+# The tools image tag depends on DATABASE_ENGINE, so take the one Compose resolves for the tools
+# service. The resolved configuration holds secrets: it is only piped through sed, never kept. The
+# read is the `if` condition so that a failed one reaches the message below: as a plain assignment,
+# set -e would end the script there without a word.
+if ! TOOLS_IMAGE=$(docker compose --profile tools config tools 2>/dev/null |
+    sed -n 's/^    image: //p' | head -n1) || [ -z "$TOOLS_IMAGE" ]; then
+    echo "Could not resolve the kit configuration (docker compose config failed); check .env." >&2
+    exit 1
+fi
+if ! docker image inspect "$TOOLS_IMAGE" >/dev/null 2>&1; then
+    echo "The tools image ($TOOLS_IMAGE) has not been built yet: run start first." >&2
     exit 1
 fi
 
@@ -185,5 +194,7 @@ fi
 # gives the Windows form under Git Bash; plain `pwd` elsewhere).
 KIT_HOST_DIR="$(pwd -W 2>/dev/null || pwd)"
 
-exec docker compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$KIT_HOST_DIR" \
+# --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+# of a password.
+exec docker --log-level error compose run --rm --no-deps --user 0:0 -e "KIT_HOST_DIR=$KIT_HOST_DIR" \
     tools sh /init/new-credential.sh "${args[@]}"

@@ -4,15 +4,17 @@
 # The Ed-Fi Alliance licenses this file to you under the Apache License, Version 2.0.
 # See the LICENSE and NOTICES files in the project root for more information.
 
-# init-datastore: registers the kit's PostgreSQL data store with CS. Without one, Ed-Fi API v8
+# init-datastore: registers the kit's data store (PostgreSQL or SQL Server, by DATABASE_ENGINE) with
+# CS. The provider and connection string come from the database adapter lib.sh sources. Without one,
+# Ed-Fi API v8
 # exits in a restart loop at startup ("Ed-Fi API v8 cannot start without proper data store
 # configuration"). Runs after init-identity (tools image), which is where the PilotKitAdmin client
 # this script authenticates as gets created.
 #
 # Idempotent by name: GET /v3/dataStores first, and only POST if "Pilot Kit" isn't already there --
-# there is no upsert endpoint. Registering again with a changed POSTGRES_PASSWORD does *not* update
-# an existing data store: CS stores the connection string encrypted, so a rotated password needs a
-# reset (docker compose down -v) rather than a re-run of this script.
+# there is no upsert endpoint. Registering again with a changed POSTGRES_PASSWORD or MSSQL_SA_PASSWORD
+# does *not* update an existing data store: CS stores the connection string encrypted, so a rotated
+# password needs a reset (docker compose down -v) rather than a re-run of this script.
 
 set -eu
 
@@ -29,11 +31,11 @@ STEP_REGISTER=register
 DATASTORE_NAME="Pilot Kit"
 
 require_env "$STEP_ENV" \
-    CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET CONFIG_BASE_URL \
-    POSTGRES_PASSWORD POSTGRES_DB_NAME DMS_DB_MAX_POOL_SIZE
+    CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET CONFIG_BASE_URL DMS_DB_MAX_POOL_SIZE
+kit_db_connect "$STEP_ENV"
 
-# A private scratch directory: the GET/POST response bodies and the request body (which carries
-# POSTGRES_PASSWORD) all live here, never in a log line, and are removed on exit either way.
+# A private scratch directory: the GET/POST response bodies and the request body (which carries the
+# database password) all live here, never in a log line, and are removed on exit either way.
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/init-datastore.XXXXXX")
 cleanup() {
     rm -rf "$WORK_DIR"
@@ -69,21 +71,22 @@ fi
 log "$STEP_CHECK" "data store '$DATASTORE_NAME' not found, registering"
 
 # ------------------------------------------------------------------------------------------------
-# Step b: register it. `provider` must be lowercase ("postgresql", not "PostgreSQL").
-# The pool size feeds Npgsql's "Maximum Pool Size", not the CS pool sizing.
+# Step b: register it, with the adapter's provider ("postgresql" or "sqlserver", lowercase) and
+# connection string, whose pool size is DMS_DB_MAX_POOL_SIZE.
 # ------------------------------------------------------------------------------------------------
 
-CONNECTION_STRING="host=db;port=5432;username=postgres;password=${POSTGRES_PASSWORD};"
-CONNECTION_STRING="${CONNECTION_STRING}database=${POSTGRES_DB_NAME};"
-CONNECTION_STRING="${CONNECTION_STRING}Maximum Pool Size=${DMS_DB_MAX_POOL_SIZE};"
+PROVIDER=$(kit_db_datastore_provider)
+CONNECTION_STRING=$(kit_db_datastore_connection_string)
 
+# The connection string carries the database password, so it reaches jq on stdin (printf is a shell
+# builtin, so it is never in any process's argv) and is read raw and whole (-R -s) as `.`; only the
+# non-secret fields are --arg.
 BODY_FILE="$WORK_DIR/register-body.json"
-jq -n \
+printf '%s' "$CONNECTION_STRING" | jq -R -s \
     --arg name "$DATASTORE_NAME" \
     --arg dataStoreType "Development" \
-    --arg provider "postgresql" \
-    --arg connectionString "$CONNECTION_STRING" \
-    '{name: $name, dataStoreType: $dataStoreType, provider: $provider, connectionString: $connectionString}' \
+    --arg provider "$PROVIDER" \
+    '{name: $name, dataStoreType: $dataStoreType, provider: $provider, connectionString: .}' \
     >"$BODY_FILE"
 
 RESPONSE_FILE="$WORK_DIR/register-response.json"
@@ -98,4 +101,4 @@ if [ "$STATUS" != "201" ]; then
     die "$STEP_REGISTER" "POST /v3/dataStores returned HTTP $STATUS: $(cat "$RESPONSE_FILE")"
 fi
 
-log "$STEP_REGISTER" "registered data store '$DATASTORE_NAME'"
+log "$STEP_REGISTER" "registered data store '$DATASTORE_NAME' (provider $PROVIDER)"

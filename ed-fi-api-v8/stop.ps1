@@ -38,7 +38,7 @@ if ($Help) {
 Assert-KitDockerRunning
 Assert-KitComposeAvailable
 
-Invoke-KitCompose stop
+Invoke-KitComposeStop
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

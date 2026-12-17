@@ -94,6 +94,31 @@ GET {{dataApiBaseUrl}}/ed-fi/feederSchoolAssociations?schoolId={{highSchoolId}}&
 Authorization: Bearer {{token.response.body.access_token}}
 
 # -------------------------------------------------------------------------------------------------
+# 4b. A session in school year 2050, the last school year both templates seed (1991-2050). The
+#     schoolYearTypeReference only resolves if that year was seeded. The natural key (schoolId +
+#     schoolYear + sessionName) is fixed, so re-running this file returns 200 instead of failing.
+# -------------------------------------------------------------------------------------------------
+
+### Write: a session in school year 2050
+POST {{dataApiBaseUrl}}/ed-fi/sessions
+Authorization: Bearer {{token.response.body.access_token}}
+Content-Type: application/json
+
+{
+  "schoolReference": { "schoolId": {{highSchoolId}} },
+  "schoolYearTypeReference": { "schoolYear": 2050 },
+  "sessionName": "Kit smoke 2049-2050",
+  "termDescriptor": "uri://ed-fi.org/TermDescriptor#Fall Semester",
+  "beginDate": "2049-08-15",
+  "endDate": "2049-12-20",
+  "totalInstructionalDays": 80
+}
+
+### Read-back, by the same natural key -- expect one row with schoolYear 2050
+GET {{dataApiBaseUrl}}/ed-fi/sessions?schoolId={{highSchoolId}}&schoolYear=2050&sessionName=Kit%20smoke%202049-2050
+Authorization: Bearer {{token.response.body.access_token}}
+
+# -------------------------------------------------------------------------------------------------
 # 5. Full paged extract: limit/offset with totalCount (FR-FEAT-7, FR-TEST-6).
 # -------------------------------------------------------------------------------------------------
 

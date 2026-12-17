@@ -4,6 +4,17 @@
 containers (schema provisioning, template loading, and later bootstrap and credential scripts).
 Compose builds it on first `up`; participants need no host .NET SDK.
 
+There are two variants, selected by the `DATABASE_ENGINE` build arg from `.env`, and each has its own
+local tag, `edfi-pilot-tools:local-postgresql` or `edfi-pilot-tools:local-mssql`, so a daemon that
+runs both engines never mixes them up. The SQL Server variant adds `sqlcmd`; the PostgreSQL variant
+downloads nothing for SQL Server. Switching engines rebuilds the image through `start`'s
+`up --build`.
+
+Only `init-identity` builds the image; the other init services and `tools` use the same tag with
+`pull_policy: never`. Compose labels each image with the service that built it, so when every service
+built the shared tag, each rerun of `start` moved it to another build and recreated the init
+containers.
+
 ## What's inside
 
 | Path / command | What it is |
@@ -12,6 +23,7 @@ Compose builds it on first `up`; participants need no host .NET SDK.
 | `/opt/bulkloadclient/EdFi.BulkLoadClient.Console.dll` | `EdFi.Suite3.BulkLoadClient.Console`, flattened from the tool package |
 | `bulkloadclient` (`/usr/local/bin`) | Wrapper for `dotnet /opt/bulkloadclient/EdFi.BulkLoadClient.Console.dll "$@"` |
 | `curl`, `jq`, `psql`, `openssl`, `unzip`, `ca-certificates` | From Ubuntu 24.04 apt; `psql` is PostgreSQL 16 |
+| `sqlcmd` (`/usr/local/bin`), SQL Server variant only | [go-sqlcmd](https://github.com/microsoft/go-sqlcmd) (MIT), one static binary; its notices are in `/usr/share/doc/go-sqlcmd/` |
 | `BULKLOADCLIENT_DLL` env var | Path of the BulkLoadClient DLL, for scripts that prefer `dotnet "$BULKLOADCLIENT_DLL"` |
 
 The image runs as the non-root `app` user (UID/GID 1654, from the .NET base image), in `WORKDIR
@@ -32,9 +44,14 @@ non-root user.
    against a pinned SHA-256, then runs `dotnet tool install --tool-path` from that local folder only.
    Nothing unverified is installed, and nuget.org is never contacted. Both tool packages carry all
    their dependencies.
-2. **`final`** (`dotnet/runtime`): copies `/opt/tools` and `/opt/bulkloadclient`, installs the apt
-   tools, and runs `api-schema-tools --version` and `bulkloadclient --version` as a build-time
-   smoke check. The check proves that both tools start on the runtime-only image.
+   For `DATABASE_ENGINE=mssql` it also downloads the pinned go-sqlcmd release archive
+   (`sqlcmd-linux-amd64.tar.bz2`) from GitHub, checks its SHA-256, and keeps only the `sqlcmd` binary
+   and its notices. A SQL Server build with an empty `SQLCMD_VERSION` or `SQLCMD_SHA256` fails with a
+   message naming them. The archive is amd64 only, like SQL Server itself.
+2. **`final`** (`dotnet/runtime`): copies `/opt/tools` and `/opt/bulkloadclient` (and `sqlcmd`, in
+   the SQL Server variant), installs the apt tools, and runs `api-schema-tools --version` and
+   `bulkloadclient --version` as a build-time smoke check. The check proves that both tools start on
+   the runtime-only image. It also checks that `sqlcmd` is present exactly in the SQL Server variant.
 
 Both packages target `net10.0` and their `*.runtimeconfig.json` require only
 `Microsoft.NETCore.App` 10.0.0. They need neither ASP.NET Core nor the SDK, so `dotnet/runtime:10.0`
@@ -56,6 +73,9 @@ participant machines with their normal network.
 | `SCHEMATOOLS_SHA256` | `ad5a45b13f6fe97e01f378b0363c4ec2a62255f06048dfb8c802cfd1f1bc3e0c` | `sha256sum` of the downloaded `.nupkg` |
 | `BULKLOADCLIENT_VERSION` | `7.3.20162` | `$PinnedBulkLoadClientVersion` in Ed-Fi API v8 `eng/Package-Management.psm1` at commit `59937bba`, which is the source commit of SchemaTools `8.1.0` (from its nuspec); `7.3.20162` unchanged from the beta2 pin |
 | `BULKLOADCLIENT_SHA256` | `8149171a717297314a1b3429f59ca67259df9d458f8537fa6fa8d9170cf6390c` | `sha256sum` of the downloaded `.nupkg` |
+| `DATABASE_ENGINE` | `postgresql` | `.env`; `mssql` selects the SQL Server variant |
+| `SQLCMD_VERSION` | none (`.env.example`: `1.11.0`) | [go-sqlcmd releases](https://github.com/microsoft/go-sqlcmd/releases); used only by the SQL Server variant |
+| `SQLCMD_SHA256` | none (`.env.example`: `2e41111d2e00782d50b9f8887bf603890af1e85e308708703e4ce27dc3c410e7`) | `sha256sum` of `sqlcmd-linux-amd64.tar.bz2` |
 
 Why Ubuntu rather than Debian: .NET 10's default Linux images are Ubuntu 24.04 (`noble`), and MCR
 publishes no GA Debian (`bookworm`/`trixie`) tags for .NET 10. The SDK `10.0.401` is built on runtime
@@ -88,8 +108,20 @@ The feed also carries BulkLoadClient `7.3.20185` (newer). It is not used, becaus
   api-schema-tools ddl provision \
     --schema /apischema/ApiSchema.json \
     --connection-string "Host=db;Port=5432;Database=${POSTGRES_DB_NAME};Username=postgres;Password=${POSTGRES_PASSWORD}" \
-    --dialect pgsql --create-database
+    --dialect pgsql --create-database --timeout 1800
   ```
+
+  `--timeout` limits each SQL command. The kit raises it because on SQL Server one batch creates nearly
+  every table, constraint and index, which could take more than 300 seconds on a slow host.
+
+  On SQL Server the kit runs the same command with `--dialect mssql` and this connection string:
+
+  ```text
+  Server=db;Database=${MSSQL_DB_NAME};User Id=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=true;
+  ```
+
+  `init/db-postgresql.sh` and `init/db-mssql.sh` supply the dialect and the connection string, and
+  `init/provision-schema.sh` makes the call.
 
   The tool reads no environment variables for this command; everything goes through flags. It runs
   the DDL in one transaction. It is create-only: a same-hash re-run is safe and preserves data, while
@@ -136,7 +168,10 @@ The feed also carries BulkLoadClient `7.3.20185` (newer). It is not used, becaus
    ```
 
    Keep the SDK and runtime images on the same .NET runtime patch level.
-5. Rebuild with `docker compose build tools` and confirm the build-time smoke check passes.
+5. Rebuild with `docker compose build init-identity` (the one service that builds this image; see
+   the header of `compose.init.yml`) and confirm the build-time smoke check passes. It
+   builds the variant `DATABASE_ENGINE` selects in `.env`; bump `SQLCMD_VERSION` and `SQLCMD_SHA256`
+   together (`curl -fsSL <release-archive-url> | sha256sum`) and check them with a SQL Server build.
 
 ## Verification status
 

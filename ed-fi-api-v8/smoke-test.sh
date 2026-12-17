@@ -28,9 +28,10 @@ Usage: ./smoke-test.sh [--check-edorgs-only] [--debug] [--help]
 
 Runs the kit's non-interactive smoke test against the running stack, through NGINX, so routing and
 TLS are exercised too (not just Ed-Fi API v8 directly). Exercises the same requests http/smoke.http documents:
-a token, Discovery, a descriptor read, a write and read-back, offset/limit and cursor paging, a
-change-query extract, an ETag update plus a stale-ETag 412, a deliberately invalid request, and (on
-the populated template only) an assessment-style reference write. Prints one PASS/FAIL/SKIP line per
+a token, Discovery, a descriptor read, a write and read-back, a session in school year 2050,
+offset/limit and cursor paging, a change-query extract, an ETag update plus a stale-ETag 412, a
+deliberately invalid request, and (on the populated template only) an assessment-style reference
+write. Prints one PASS/FAIL/SKIP line per
 step and a summary, and exits non-zero if any step failed.
 
 Options:
@@ -80,13 +81,24 @@ if [ ! -f "$SCRIPT_DIR/.env" ]; then
     exit 1
 fi
 
-if ! docker image inspect edfi-pilot-tools:local >/dev/null 2>&1; then
-    echo "The tools image (edfi-pilot-tools:local) has not been built yet: run start first." >&2
+# The tools image tag depends on DATABASE_ENGINE, so take the one Compose resolves for the tools
+# service. The resolved configuration holds secrets: it is only piped through sed, never kept. The
+# read is the `if` condition so that a failed one reaches the message below: as a plain assignment,
+# set -e would end the script there without a word.
+if ! TOOLS_IMAGE=$(docker compose --profile tools config tools 2>/dev/null |
+    sed -n 's/^    image: //p' | head -n1) || [ -z "$TOOLS_IMAGE" ]; then
+    echo "Could not resolve the kit configuration (docker compose config failed); check .env." >&2
+    exit 1
+fi
+if ! docker image inspect "$TOOLS_IMAGE" >/dev/null 2>&1; then
+    echo "The tools image ($TOOLS_IMAGE) has not been built yet: run start first." >&2
     exit 1
 fi
 
+# --log-level error: without it, Compose names the text after an unescaped '$' in .env, which can be part
+# of a password.
 if [ "$CHECK_EDORGS_ONLY" -eq 1 ]; then
-    exec docker compose run --rm --no-deps --user 0:0 tools \
+    exec docker --log-level error compose run --rm --no-deps --user 0:0 tools \
         sh /init/check-edorgs-http.sh
 fi
 
@@ -96,5 +108,5 @@ if [ ! -f "$SCRIPT_DIR/.runtime/bootstrap-credentials.json" ]; then
     exit 1
 fi
 
-exec docker compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$DEBUG" tools \
+exec docker --log-level error compose run --rm --no-deps --user 0:0 -e "SMOKE_TEST_DEBUG=$DEBUG" tools \
     sh /init/smoke-test.sh

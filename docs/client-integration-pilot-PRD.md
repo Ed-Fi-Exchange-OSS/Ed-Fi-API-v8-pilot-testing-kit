@@ -149,7 +149,8 @@ integration shapes they are building.
 
 The kit is a single Docker Compose project on one host. NGINX is the only
 ingress, terminating local HTTPS and routing by path to the platform services.
-PostgreSQL is the only database engine. Host scripts handle lifecycle,
+PostgreSQL is the default database engine; SQL Server is an opt-in alternative
+chosen before first startup. Host scripts handle lifecycle,
 credential provisioning, and reporting; they talk to the stack through the same
 published interfaces a participant's client would use.
 
@@ -163,7 +164,7 @@ graph TD
   nginx --> ods["ODS/API 7.3.2 (optional Compose profile)"]
   nginx --> adminapi["ODS Admin API 2.3.2 (optional Compose profile)"]
   nginx --> swaggerUI["Ed-Fi Swagger UI"]
-  api --> dmsdb[("PostgreSQL - Ed-Fi API and CS databases")]
+  api --> dmsdb[("PostgreSQL or SQL Server - Ed-Fi API and CS databases")]
   CS --> dmsdb
   ods --> odsdb[("PostgreSQL - ODS/API databases")]
   adminapi --> odsdb
@@ -175,7 +176,8 @@ graph TD
 ### Topology summary
 
 - **Default stack:** NGINX, Ed-Fi API v8 (Ed-Fi API), Ed-Fi CS, Ed-Fi Swagger UI,
-  PostgreSQL.
+  PostgreSQL by default, or SQL Server as an opt-in alternative chosen before
+  first startup.
   - Ed-Fi API/CS version: a recent snapshot from the `main` branch, post 8.0 release,
     published as a pinnable pre-release.
 - **Optional `odsapi` Compose profile:** Ed-Fi ODS/API 7.3.2 and ODS Admin API
@@ -238,10 +240,21 @@ release; `SHOULD` is intended but negotiable; `MAY` is optional.
 - **FR-PLAT-3:** The database SHALL be initialized with the minimal template
   equivalent by default — required descriptors and platform structures only,
   with no additional sample data.
-- **FR-PLAT-4:** PostgreSQL SHALL be the only supported database engine.
+- **FR-PLAT-4:** PostgreSQL SHALL be the default database engine. SQL Server
+  SHALL be selectable through one documented setting before the first
+  initialization, and selecting it SHALL configure both Ed-Fi API and CS to use
+  it. Both templates SHALL initialize and pass the smoke test on either engine.
+  SQL Server requires an amd64 host, because Microsoft publishes the SQL Server
+  container image for amd64 only; NFR-PORT-1 applies to the SQL Server option on
+  amd64 hosts.
 - **FR-PLAT-5:** Every service image SHALL be referenced by a pinned, published
   tag supplied through environment configuration, so that all participants in a
-  given pilot round run the same versions.
+  given pilot round run the same versions. One exception: SQL Server's license
+  does not allow publishing an image with SQL Server as its base layer. The kit
+  SHALL therefore distribute the SQL Server database image's Dockerfile and
+  build instructions, each participant SHALL build that image locally from a
+  Microsoft base image pinned by tag and digest, and the image SHALL never be
+  published to a registry.
 - **FR-PLAT-6:** The kit SHALL keep the service inventory to the minimum needed
   to satisfy the feature requirements in section 3.4; components that exist only
   to support unrelated Ed-Fi products SHALL be excluded.
@@ -740,7 +753,10 @@ created on their behalf rather than inheriting an opaque seeded state.
     installs Ubuntu packages through apt;
   - downloading the Ed-Fi Data Standard 5.2 release archive from GitHub on the
     first initialization of either template, after which it is cached in a
-    local volume until a reset removes it.
+    local volume until a reset removes it;
+  - when SQL Server is selected, pulling the pinned SQL Server base image from
+    mcr.microsoft.com to build the local database image, and downloading the
+    pinned go-sqlcmd release from GitHub into the tools image.
 
   One runtime exception is documented: the browser-based Swagger UI loads its
   pinned `swagger-ui-dist` assets from unpkg.com, so the participant's browser,
@@ -830,7 +846,7 @@ created on their behalf rather than inheriting an opaque seeded state.
 | NGINX | HTTPS termination, path routing, `/data/v3` rewrite, optional rate limiting | Container, host HTTPS port | Config template, generated certificate files |
 | Ed-Fi API v8 | System under test: Discovery, Resources, Descriptors, metadata, change queries, Profiles, ETags, paging, built-in OAuth2 | Container | Platform settings, claim set configuration, DS 5.2 artifacts |
 | Ed-Fi CS | Vendor, application, and credential management for the v8 stack | Container | CS database schema and configuration |
-| PostgreSQL (v8) | Persistence for Ed-Fi API and CS | Container | Credentials, named volume, minimal or populated template initialization |
+| PostgreSQL or SQL Server (v8) | Persistence for Ed-Fi API and CS | Container; the SQL Server image is built locally and never published | Credentials, named volume, minimal or populated template initialization |
 | ODS/API 7.3.2 | Optional comparative system under test, with built-in OAuth2 | Container, `odsapi` profile | Image tag, route, credentials |
 | Ed-Fi ODS Admin API | Vendor, application, and credential management for the v7 stack | Container | EdFi_Admin and EdFi_Security databases |
 | Ed-Fi Swagger UI | Web app for API documentation and testing | Container, both profiles | none |
@@ -848,8 +864,6 @@ created on their behalf rather than inheriting an opaque seeded state.
 
 ### Explicitly out of scope
 
-- Microsoft SQL Server. PostgreSQL is the only supported engine, and no SQL
-  Server variant is planned for this kit.
 - Ed-Fi Admin App. Configuration is handled by Ed-Fi CS or Ed-Fi ODS Admin API;
   no administrative UI is provided.
 - Keycloak or any external identity provider. Both platforms' built-in OAuth2

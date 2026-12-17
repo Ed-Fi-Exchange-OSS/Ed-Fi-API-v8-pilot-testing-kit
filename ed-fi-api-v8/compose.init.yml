@@ -6,12 +6,32 @@
 # The locally built tools image, the one-shot initialization services that use it, and the `tools`
 # service that runs participant scripts on demand.
 #
-# Every service that uses the tools image merges x-tools-image, which carries both image: and build:.
-# `tools` is profile-gated, and a plain `up` doesn't build profile-gated services, so without the
-# shared build: section init-identity would try to pull edfi-pilot-tools:local, which isn't published.
+# The tools image is built by exactly one service, init-identity (x-tools-build). Every other service
+# that uses it merges x-tools-image: the same image: tag, never built or pulled by that service.
+#   - One builder, because Compose labels each image it builds with the building service's name. When
+#     several services built this one tag, their builds differed in that label, the last to finish
+#     took the tag, and a rerun of start that finished in another order recreated every init-*
+#     container.
+#   - init-identity, because `tools` is profile-gated and a plain `up` doesn't build profile-gated
+#     services; start always runs init-identity, so `up --build` always refreshes the tag that `tools`
+#     (`docker compose run tools ...`) then uses.
+#   - pull_policy: never on the others, because the tag isn't published: without it, a first `up`
+#     tries to pull it before init-identity's build exists.
+# To rebuild the image alone: `docker compose build init-identity` (or `docker compose build`).
+#
+# Each engine's database password is optional here (no :?), because these services run on either
+# engine and only that engine's adapter (init/db-<engine>.sh) uses it. The engine that is selected
+# still requires its own: compose.db-postgresql.yml refuses an empty POSTGRES_PASSWORD, start checks
+# MSSQL_SA_PASSWORD, and each adapter checks its password again.
 
 x-tools-image: &tools-image
-  image: edfi-pilot-tools:local
+  # One tag per engine: the SQL Server variant adds sqlcmd, so the two must not overwrite each other
+  # on a daemon that runs both.
+  image: edfi-pilot-tools:local-${DATABASE_ENGINE:-postgresql}
+  pull_policy: never
+
+x-tools-build: &tools-build
+  image: edfi-pilot-tools:local-${DATABASE_ENGINE:-postgresql}
   build:
     context: ./tools
     args:
@@ -21,6 +41,12 @@ x-tools-image: &tools-image
       SCHEMATOOLS_SHA256: ${SCHEMATOOLS_SHA256:?SCHEMATOOLS_SHA256 must be set in .env}
       BULKLOADCLIENT_VERSION: ${BULKLOADCLIENT_VERSION:?BULKLOADCLIENT_VERSION must be set in .env}
       BULKLOADCLIENT_SHA256: ${BULKLOADCLIENT_SHA256:?BULKLOADCLIENT_SHA256 must be set in .env}
+      # The variant: a SQL Server build adds go-sqlcmd. Optional (no :?), so a .env from before the
+      # SQL Server option still parses. Start checks the pins on SQL Server, and tools/Dockerfile
+      # fails a SQL Server build without them.
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      SQLCMD_VERSION: ${SQLCMD_VERSION:-}
+      SQLCMD_SHA256: ${SQLCMD_SHA256:-}
 
 # YAML anchors don't cross include: files, so each file defines its own copy.
 x-logging: &logging
@@ -49,8 +75,11 @@ services:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-https://localhost}
       DMS_PATH_BASE: ${DMS_PATH_BASE:-api}
       CONFIGURATION_SERVICE_PATH_BASE: ${CONFIGURATION_SERVICE_PATH_BASE:-config}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+      MSSQL_DB_NAME: ${MSSQL_DB_NAME:-edfi_datamanagementservice}
       DATABASE_TEMPLATE: ${DATABASE_TEMPLATE:-minimal}
       POPULATED_SEED_EDORG_IDS: ${POPULATED_SEED_EDORG_IDS:-255901,255950,6000203,19255901}
       DATA_V3_REWRITE_ENABLED: ${DATA_V3_REWRITE_ENABLED:-true}
@@ -67,11 +96,14 @@ services:
   # Seeds the OpenIddict signing key and the CS system clients, then requests a token to prove them.
   # CS creates its own tables, so this runs after CS is healthy. See init/identity.sh.
   init-identity:
-    <<: *tools-image
+    <<: *tools-build
     command: ["sh", "/init/identity.sh"]
     environment:
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+      MSSQL_DB_NAME: ${MSSQL_DB_NAME:-edfi_datamanagementservice}
       CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET: ${CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET:?CONFIGURATION_SERVICE_SERVICE_CLIENT_SECRET must be set in .env}
       CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET: ${CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET:?CONFIGURATION_SERVICE_READONLY_CLIENT_SECRET must be set in .env}
       CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET: ${CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET:?CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET must be set in .env}
@@ -113,8 +145,11 @@ services:
       CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET: ${CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET:?CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET must be set in .env}
       # Direct, without the NGINX path base; /connect/token answers here.
       CONFIG_BASE_URL: http://config:8081
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+      MSSQL_DB_NAME: ${MSSQL_DB_NAME:-edfi_datamanagementservice}
       DMS_DB_MAX_POOL_SIZE: ${DMS_DB_MAX_POOL_SIZE:-50}
     volumes:
       - ./init:/init:ro
@@ -130,8 +165,11 @@ services:
     <<: *tools-image
     command: ["sh", "/init/provision-schema.sh"]
     environment:
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+      MSSQL_DB_NAME: ${MSSQL_DB_NAME:-edfi_datamanagementservice}
     volumes:
       - ./init:/init:ro
       - api-schema:/app/ApiSchema:ro
@@ -182,8 +220,11 @@ services:
       DMS_BASE_URL: http://dms:8080/${DMS_PATH_BASE:-api}
       CONFIG_BASE_URL: http://config:8081
       CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET: ${CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET:?CONFIGURATION_SERVICE_ADMIN_CLIENT_SECRET must be set in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB_NAME: ${POSTGRES_DB_NAME:-edfi_datamanagementservice}
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+      MSSQL_DB_NAME: ${MSSQL_DB_NAME:-edfi_datamanagementservice}
       DATA_STANDARD_URL: ${DATA_STANDARD_URL:?DATA_STANDARD_URL must be set in .env}
       DATA_STANDARD_VERSION: ${DATA_STANDARD_VERSION:?DATA_STANDARD_VERSION must be set in .env}
       DATA_STANDARD_CONTENT_SHA256: ${DATA_STANDARD_CONTENT_SHA256:?DATA_STANDARD_CONTENT_SHA256 must be set in .env}
@@ -203,8 +244,8 @@ services:
     logging: *logging
 
   # Creates the bootstrap credential (written to .runtime/bootstrap-credentials.json) and any missing
-  # baseline education organizations. Rerun with `docker compose run --rm init-bootstrap`. Runs as
-  # root to write the bind mount, then gives the file to the owner of .runtime/ (tracked in git, so
+  # baseline education organizations. Rerun with `docker compose run --rm --no-deps init-bootstrap`.
+  # Runs as root to write the bind mount, then gives the file to the owner of .runtime/ (tracked in git, so
   # it's the host user). See init/bootstrap.sh.
   init-bootstrap:
     <<: *tools-image

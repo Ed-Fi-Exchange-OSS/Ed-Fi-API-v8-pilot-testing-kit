@@ -6,9 +6,12 @@
 # Ed-Fi API v8 client integration pilot kit.
 #
 # The topology is split by concern so that changes to one area rarely touch another:
-#   compose.core.yml     PostgreSQL, Configuration Service (CS), Ed-Fi API v8 (Ed-Fi API v8)
+#   compose.core.yml     Configuration Service (CS), Ed-Fi API v8 (Ed-Fi API v8)
 #   compose.init.yml     the locally built tools image and the one-shot initialization services
-#   compose.ingress.yml  NGINX (the only published service), Swagger UI, PGAdmin
+#   compose.ingress.yml  NGINX (the only published service), Swagger UI
+#   compose.db-<engine>.yml  the database engine that DATABASE_ENGINE selects (default postgresql).
+#                        compose.db-postgresql.yml is PostgreSQL and PGAdmin. CS and Ed-Fi API v8 read
+#                        the engine's connection strings from compose.db-<engine>.env.
 #
 # All configuration comes from .env in this directory (copy .env.example). Do not edit these files to
 # configure the kit, and do not use --env-file: included files also read ./.env, so an alternate file
@@ -20,3 +23,4 @@ include:
   - compose.core.yml
   - compose.init.yml
   - compose.ingress.yml
+  - compose.db-${DATABASE_ENGINE:-postgresql}.yml

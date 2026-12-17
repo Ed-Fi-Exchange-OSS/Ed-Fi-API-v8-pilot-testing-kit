@@ -12,6 +12,7 @@ on:
     paths:
       - 'ed-fi-api-v8/**'
       - '.github/workflows/kit-smoke.yml'
+      - '.github/scripts/**'
   schedule:
     # 06:17 UTC daily
     - cron: '17 6 * * *'
@@ -32,7 +33,7 @@ jobs:
         run: >
           shellcheck -x
           start.sh stop.sh reset.sh bootstrap.sh new-credential.sh smoke-test.sh
-          scripts/lib.sh ssl/generate-certificate.sh
+          scripts/lib.sh ssl/generate-certificate.sh sqlserver/entrypoint.sh
 
       - name: shellcheck - container init scripts
         working-directory: ed-fi-api-v8/init
@@ -41,6 +42,31 @@ jobs:
       - name: shellcheck - tools and nginx entrypoint scripts
         working-directory: ed-fi-api-v8
         run: shellcheck tools/bulkloadclient.sh nginx/entrypoint.d/40-kit-features.sh
+
+      - name: shellcheck - CI scripts
+        run: shellcheck .github/scripts/*.sh
+
+      # macOS ships Bash 3.2 (FR-LIFE-2, NFR-PORT-1), which rejects some syntax that this runner's Bash
+      # and shellcheck accept. This only parses the scripts; nothing runs.
+      - name: Parse the host scripts with Bash 3.2
+        working-directory: ed-fi-api-v8
+        run: |
+          docker run --rm -v "$PWD:/kit:ro" -w /kit \
+            bash:3.2@sha256:c96e207d53f6a1cd1758e53319fb534940b0715547f0db50b498e36db743015a \
+            bash -c '
+              rc=0
+              for script in *.sh scripts/*.sh ssl/*.sh; do
+                echo "$script"
+                bash -n "$script" || rc=1
+              done
+              exit "$rc"
+            '
+
+      - name: Read the configuration with the minimum Docker Compose
+        run: bash .github/scripts/assert-minimum-compose.sh ed-fi-api-v8
+
+      - name: Check start and reset in the cases that need no stack
+        run: bash .github/scripts/assert-no-stack-cases.sh ed-fi-api-v8
 
   psscriptanalyzer:
     name: PSScriptAnalyzer
@@ -53,9 +79,22 @@ jobs:
       contents: read
 
   kit-smoke-minimal:
-    name: Kit smoke test (minimal template)
+    name: Kit smoke test (minimal template, ${{ matrix.database_engine }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # One leg per database engine. The SQL Server database image is built by start's `up --build` on
+    # this runner and discarded with it: SQL Server's license forbids publishing an image that
+    # contains it, so no job here logs in to a registry, pushes, or exports a build cache.
+    strategy:
+      fail-fast: false
+      matrix:
+        database_engine: [postgresql, mssql]
+        include:
+          - database_engine: postgresql
+            other_engine: mssql
+          - database_engine: mssql
+            other_engine: postgresql
+            accept_eula: --accept-sql-server-eula
     # Budget: the README measures a clean minimal `up` in roughly a minute of load time,
     # but a CI runner also pays for every image pull and the tools image's from-scratch build
     # (dotnet/sdk-based) on every run, with no layer cache carried over between runs. 20 minutes
@@ -73,11 +112,81 @@ jobs:
           docker version
           docker compose version
 
-      - name: Start the kit (minimal template)
-        run: ./ed-fi-api-v8/start.sh --template minimal
+      - name: Start the kit (minimal template, ${{ matrix.database_engine }})
+        run: >
+          ./ed-fi-api-v8/start.sh --template minimal
+          --database-engine ${{ matrix.database_engine }} ${{ matrix.accept_eula }}
 
       - name: Run the smoke test
         run: ./ed-fi-api-v8/smoke-test.sh
+
+      # SQL Server's usage data must not find Microsoft's servers (dns in compose.db-mssql.yml). This checks
+      # name lookup only, not that the container is cut off from the network.
+      - name: Check that the database can't look up names outside the kit
+        if: matrix.database_engine == 'mssql'
+        working-directory: ed-fi-api-v8
+        run: |
+          docker compose exec -T db getent hosts config
+          if docker compose exec -T db getent hosts settings-win.data.microsoft.com; then
+            echo "FAIL: the db container can look up Microsoft's servers."
+            exit 1
+          fi
+
+      # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
+      # the committed .env.example (tag and digest). Bash in every job, so one script serves both
+      # shells; its output stays in the job log.
+      - name: Check the running images against the .env.example pins
+        shell: bash
+        run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
+
+      # FR-LIFE-4: rerunning start, then bootstrap, against the running stack must succeed and replace no
+      # container. start runs without its options this time, as a participant reruns it: the engine and
+      # template come from .env.
+      - name: Record the running containers
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh save ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Start again
+        run: ./ed-fi-api-v8/start.sh ${{ matrix.accept_eula }}
+
+      - name: Check that starting again replaced no container
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Run bootstrap again
+        run: ./ed-fi-api-v8/bootstrap.sh
+
+      - name: Check that bootstrap replaced no container
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Check that bootstrap updates the credential file's URLs
+        run: bash .github/scripts/assert-credential-urls.sh ed-fi-api-v8 ./bootstrap.sh
+
+      # One engine can't use the other's database, so start must refuse to switch, changing nothing. It refuses
+      # before it asks about the SQL Server license, so no acceptance is passed.
+      - name: Check that start refuses to switch to ${{ matrix.other_engine }}
+        run: >
+          bash .github/scripts/assert-engine-switch-refused.sh ed-fi-api-v8
+          ./start.sh --database-engine ${{ matrix.other_engine }}
+
+      - name: Check that the refused start replaced no container
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      # stop, and the teardown's reset, run as they do for a participant who has already selected the other
+      # engine: they must also cover what only the running engine uses (pgAdmin, the database volume).
+      - name: Stop the stack with ${{ matrix.other_engine }} selected
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
+        run: ./ed-fi-api-v8/stop.sh
+
+      - name: Check that stop left nothing running
+        run: bash .github/scripts/assert-stack-down.sh stopped ed-fi-api-v8
 
       # From here on, run regardless of whether the steps above succeeded, so a failure is
       # debuggable from the Actions UI without re-running anything.
@@ -90,21 +199,38 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kit-smoke-logs-minimal
+          name: kit-smoke-logs-minimal-${{ matrix.database_engine }}
           path: |
             ed-fi-api-v8/logs/
             ed-fi-api-v8/compose-logs.txt
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Tear down the stack
+      - name: Tear down the stack with ${{ matrix.other_engine }} selected
         if: always()
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
         run: ./ed-fi-api-v8/reset.sh --force
 
+      - name: Check that reset left no container or volume
+        run: bash .github/scripts/assert-stack-down.sh removed ed-fi-api-v8
+
   kit-smoke-minimal-pwsh:
-    name: Kit smoke test (minimal template, PowerShell)
+    name: Kit smoke test (minimal template, PowerShell, ${{ matrix.database_engine }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # The same engine matrix as kit-smoke-minimal (see its comment): no registry login, push or
+    # cache export.
+    strategy:
+      fail-fast: false
+      matrix:
+        database_engine: [postgresql, mssql]
+        include:
+          - database_engine: postgresql
+            other_engine: mssql
+          - database_engine: mssql
+            other_engine: postgresql
+            accept_eula: -AcceptSqlServerEula
     # Same budget as the Bash minimal job; this one drives the stack through the .ps1 scripts so
     # PowerShell-only regressions fail CI instead of relying on manual QA.
     timeout-minutes: 20
@@ -123,8 +249,10 @@ jobs:
           docker version
           docker compose version
 
-      - name: Start the kit (minimal template)
-        run: ./ed-fi-api-v8/start.ps1 -Template minimal
+      - name: Start the kit (minimal template, ${{ matrix.database_engine }})
+        run: >
+          ./ed-fi-api-v8/start.ps1 -Template minimal
+          -DatabaseEngine ${{ matrix.database_engine }} ${{ matrix.accept_eula }}
 
       - name: Run the smoke test
         run: ./ed-fi-api-v8/smoke-test.ps1
@@ -136,6 +264,83 @@ jobs:
           ./new-credential.ps1 -Shape assessment -Name ci-assessment
           ./new-credential.ps1 -Shape warehouse -Name ci-warehouse
 
+      # SQL Server's usage data must not find Microsoft's servers (dns in compose.db-mssql.yml). This checks
+      # name lookup only, not that the container is cut off from the network.
+      - name: Check that the database can't look up names outside the kit
+        if: matrix.database_engine == 'mssql'
+        shell: bash
+        working-directory: ed-fi-api-v8
+        run: |
+          docker compose exec -T db getent hosts config
+          if docker compose exec -T db getent hosts settings-win.data.microsoft.com; then
+            echo "FAIL: the db container can look up Microsoft's servers."
+            exit 1
+          fi
+
+      # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
+      # the committed .env.example (tag and digest). Bash in every job, so one script serves both
+      # shells; its output stays in the job log.
+      - name: Check the running images against the .env.example pins
+        shell: bash
+        run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
+
+      # FR-LIFE-4: rerunning start, then bootstrap, against the running stack must succeed and replace no
+      # container. start runs without its options this time, as a participant reruns it: the engine and
+      # template come from .env. Each step is a new PowerShell process, so bootstrap runs without the license
+      # acceptance that start.ps1 leaves in its session.
+      - name: Record the running containers
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh save ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Start again
+        run: ./ed-fi-api-v8/start.ps1 ${{ matrix.accept_eula }}
+
+      - name: Check that starting again replaced no container
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Run bootstrap again
+        run: ./ed-fi-api-v8/bootstrap.ps1
+
+      - name: Check that bootstrap replaced no container
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      - name: Check that bootstrap updates the credential file's URLs
+        shell: bash
+        run: bash .github/scripts/assert-credential-urls.sh ed-fi-api-v8 pwsh -NoProfile -File ./bootstrap.ps1
+
+      # One engine can't use the other's database, so start must refuse to switch, changing nothing. It refuses
+      # before it asks about the SQL Server license, so no acceptance is passed.
+      - name: Check that start refuses to switch to ${{ matrix.other_engine }}
+        shell: bash
+        run: >
+          bash .github/scripts/assert-engine-switch-refused.sh ed-fi-api-v8
+          pwsh -NoProfile -File ./start.ps1 -DatabaseEngine ${{ matrix.other_engine }}
+
+      - name: Check that the refused start replaced no container
+        shell: bash
+        run: >
+          bash .github/scripts/assert-containers-unchanged.sh check ed-fi-api-v8
+          "$RUNNER_TEMP/containers.txt"
+
+      # stop, and the teardown's reset, run as they do for a participant who has already selected the other
+      # engine: they must also cover what only the running engine uses (pgAdmin, the database volume).
+      - name: Stop the stack with ${{ matrix.other_engine }} selected
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
+        run: ./ed-fi-api-v8/stop.ps1
+
+      - name: Check that stop left nothing running
+        shell: bash
+        run: bash .github/scripts/assert-stack-down.sh stopped ed-fi-api-v8
+
       # From here on, run regardless of whether the steps above succeeded.
       - name: Collect docker compose logs
         if: always()
@@ -146,22 +351,37 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kit-smoke-logs-minimal-pwsh
+          name: kit-smoke-logs-minimal-pwsh-${{ matrix.database_engine }}
           path: |
             ed-fi-api-v8/logs/
             ed-fi-api-v8/compose-logs.txt
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Tear down the stack
+      - name: Tear down the stack with ${{ matrix.other_engine }} selected
         if: always()
+        env:
+          DATABASE_ENGINE: ${{ matrix.other_engine }}
         run: ./ed-fi-api-v8/reset.ps1 -Force
 
+      - name: Check that reset left no container or volume
+        shell: bash
+        run: bash .github/scripts/assert-stack-down.sh removed ed-fi-api-v8
+
   kit-smoke-populated:
-    name: Kit smoke test (populated template)
+    name: Kit smoke test (populated template, ${{ matrix.database_engine }})
     # This is an expensive job - do not run it on every pull request
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # The same engine matrix as kit-smoke-minimal (see its comment): no registry login, push or
+    # cache export.
+    strategy:
+      fail-fast: false
+      matrix:
+        database_engine: [postgresql, mssql]
+        include:
+          - database_engine: mssql
+            accept_eula: --accept-sql-server-eula
     # Budget: the README measures a clean populated `up` at about 200s (around 3.3
     # minutes) of load time on a reference host, and about 8 minutes for the whole clean stack
     # end-to-end there. A CI runner also pays for image pulls and the tools image build on every
@@ -180,11 +400,20 @@ jobs:
           docker version
           docker compose version
 
-      - name: Start the kit (populated template)
-        run: ./ed-fi-api-v8/start.sh --template populated
+      - name: Start the kit (populated template, ${{ matrix.database_engine }})
+        run: >
+          ./ed-fi-api-v8/start.sh --template populated
+          --database-engine ${{ matrix.database_engine }} ${{ matrix.accept_eula }}
 
       - name: Run the smoke test
         run: ./ed-fi-api-v8/smoke-test.sh
+
+      # DMS-1740 AC4: the API and Configuration Service containers run exactly the images pinned in
+      # the committed .env.example (tag and digest). Bash in every job, so one script serves both
+      # shells; its output stays in the job log.
+      - name: Check the running images against the .env.example pins
+        shell: bash
+        run: bash .github/scripts/assert-image-pins.sh ed-fi-api-v8
 
       - name: Collect docker compose logs
         if: always()
@@ -195,7 +424,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kit-smoke-logs-populated
+          name: kit-smoke-logs-populated-${{ matrix.database_engine }}
           path: |
             ed-fi-api-v8/logs/
             ed-fi-api-v8/compose-logs.txt
