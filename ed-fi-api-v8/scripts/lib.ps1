@@ -122,9 +122,10 @@ Set-StrictMode -Version Latest
 
 $script:KitDir = Split-Path -Parent $PSScriptRoot
 
+# Not Write-Output: that would add the message to what the calling function returns.
 function Write-KitLog {
     param([Parameter(Mandatory)][AllowEmptyString()][string] $Message)
-    Write-Host $Message
+    Write-Information -MessageData $Message -InformationAction Continue
 }
 
 function Write-KitWarn {
