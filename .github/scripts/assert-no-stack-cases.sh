@@ -10,9 +10,10 @@
 #   - reset works without a .env, as that guide has participants do, and deletes both engines' volumes, but
 #     never those of another copy of the kit on the same host, which it can't always tell apart by name, or
 #     of another Compose file run from the kit folder;
-#   - reset deletes nothing when the project name in .env uses a variable that is empty, not set or set below
-#     it, or when an empty exported variable hides that name, because what is left can be another copy's name.
-#     start refuses too, on SQL Server only;
+#   - reset deletes nothing unless the project name is written out in full: not when the name in .env uses a
+#     variable, whatever its value, and not when an empty exported variable hides that name, because what is
+#     left can be another copy's name. start refuses too, on SQL Server only;
+#   - the copy of .env that this check makes, secrets included, is never left behind;
 #   - start checks a changed port even while the service that uses it is running;
 #   - a port range, which start accepts, doesn't make it fail after reset --start has deleted the data;
 #   - SQL Server is refused on a host that isn't amd64, by reset --start before it deletes anything;
@@ -53,6 +54,9 @@ remove_projects() {
 }
 
 scratch=$(mktemp -d)
+# The kit's temporary files go here too, so that check_cases can tell if any is left.
+mkdir "$scratch/tmp"
+export TMPDIR="$scratch/tmp"
 listener=""
 cleanup() {
     [ -z "$listener" ] || kill "$listener" 2>/dev/null || true
@@ -349,26 +353,29 @@ check_cases() {
     remove_projects
 
     echo "- the project name in .env uses a variable that isn't set"
-    local unset_name="uses a variable that isn't set"
+    local other_kit="which may belong to another copy of the kit, because its name isn't written out in full"
     create_volumes "$default"
     create_volumes "$second"
     # The password's variable differs from the name's only in letter case: neither may hide the other.
     # shellcheck disable=SC2016  # Compose expands these
     sed -e 's/^KIT_PROJECT_NAME=.*/&$PILOT_SUFFIX/' -e 's/^POSTGRES_PASSWORD=.*/&$pilot_suffix/' \
         .env.example >.env
-    expect_refusal "$unset_name" "${reset[@]}"
+    expect_refusal "$other_kit" "${reset[@]}"
     ! grep -qi pilot_suffix <<<"$output" || fail "reset printed the variable's name."
-    PATH="$scratch/no-up:$PATH" expect_refusal "$unset_name" "${reset_start[@]}"
-    DATABASE_ENGINE=mssql expect_refusal "$unset_name" "${reset[@]}"
-    PATH="$scratch/no-up:$PATH" expect_refusal "$unset_name" "${start_mssql[@]}"
+    PATH="$scratch/no-up:$PATH" expect_refusal "$other_kit" "${reset_start[@]}"
+    DATABASE_ENGINE=mssql expect_refusal "$other_kit" "${reset[@]}"
+    PATH="$scratch/no-up:$PATH" expect_refusal "$other_kit" "${start_mssql[@]}"
+    # With a value in this shell, the name is complete, but the value can be left from another copy's session.
+    PILOT_SUFFIX=-second expect_refusal "$other_kit" "${reset[@]}"
     expect_kept "$default"
-    PILOT_SUFFIX=-second expect_reset "$second" "${reset[@]}"
+    expect_kept "$second"
+    # Naming the project in the shell settles it.
+    KIT_PROJECT_NAME="$second" expect_reset "$second" "${reset[@]}"
     expect_kept "$default"
     KIT_PROJECT_NAME="$default" expect_reset "$default" "${reset[@]}"
     expect_up "${start[@]}"
 
     echo "- the project name in .env uses a variable that is empty"
-    local other_kit="which may belong to another copy of the kit"
     rm -f .env
     create_volumes "$default"
     create_container "$default" "$scratch/other"
@@ -417,16 +424,26 @@ check_cases() {
         -e "s/^KIT_PROJECT_NAME=/PILOT_PART=$default\${PILOT_SUFFIX:-}\n&/" .env.example >.env
     expect_refusal "$other_kit" "${reset[@]}"
     expect_both_kept
-    # Two variables, and neither changes the name without the other.
+    # Two variables, and neither changes the name without the other. Then the same, through a third one.
     # shellcheck disable=SC2016
     sed 's/^KIT_PROJECT_NAME=.*/&${PILOT_ON:+$PILOT_SUFFIX}\nPILOT_ON=1\nPILOT_SUFFIX=-second/' \
         .env.example >.env
     expect_refusal "$other_kit" "${reset[@]}"
     expect_both_kept
+    sed -e "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=\$PILOT_PART\nPILOT_ON=1\nPILOT_SUFFIX=-second/" \
+        -e "s/^KIT_PROJECT_NAME=/PILOT_PART=$default\${PILOT_ON:+\$PILOT_SUFFIX}\n&/" .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    PATH="$scratch/no-up:$PATH" expect_refusal "$other_kit" "${start_mssql[@]}"
+    expect_both_kept
 
-    echo "- the project name in .env uses a variable that is set above it"
+    echo "- the project name in .env is complete, but uses a variable"
     # shellcheck disable=SC2016
-    sed 's/^KIT_PROJECT_NAME=.*/PILOT_SUFFIX=-second\n&${PILOT_SUFFIX:-}/' .env.example >.env
+    sed 's/^KIT_PROJECT_NAME=.*/PILOT_SUFFIX=-second\n&$PILOT_SUFFIX/' .env.example >.env
+    expect_refusal "$other_kit" "${reset[@]}"
+    expect_both_kept
+
+    echo "- the project name in .env is written out in full, with uppercase letters"
+    sed "s/^KIT_PROJECT_NAME=.*/KIT_PROJECT_NAME=$default-SECOND/" .env.example >.env
     expect_reset "$second" "${reset[@]}"
     expect_kept "$default"
     expect_container "$default"
@@ -447,6 +464,13 @@ check_cases() {
     sed 's/^POSTGRES_PASSWORD=.*/&$pilot_suffix/' .env.example >.env
     expect_reset "$default" "${reset[@]}"
     rm -f .env
+
+    echo "- the copies of .env that those checks made"
+    if compgen -G "$TMPDIR/kit-name*" >/dev/null; then
+        fail "a copy of .env was left in the temporary folder."
+    else
+        echo "OK: none is left"
+    fi
 
     echo "- a port changed while the database is running"
     docker compose -p "$default" -f "$scratch/running-db.yml" up -d >/dev/null 2>&1

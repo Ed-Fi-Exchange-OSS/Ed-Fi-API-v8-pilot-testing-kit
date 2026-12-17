@@ -26,9 +26,10 @@
     The project is the one Compose resolves from .env and session variables (KIT_PROJECT_NAME,
     COMPOSE_PROJECT_NAME). Runs: docker compose -p <project> down -v --remove-orphans, then
     docker volume rm for any database or pgAdmin volume of that project still left (the other
-    engine's). If the name is empty, or uses a variable that is empty, not set or set below it in .env,
-    reset changes nothing, even with -Force: without that part, it can be the name of another copy of
-    the kit.
+    engine's). The name must be written out in full in .env, or in this session. If it is empty or uses
+    a variable, reset changes nothing, even with -Force: a shortened name can be another copy of the
+    kit. To name the project for one run:
+    $env:KIT_PROJECT_NAME = '<name>'; ./reset.ps1; Remove-Item Env:KIT_PROJECT_NAME
 
     Without -Force, this prompts for confirmation and shows exactly what will be removed. Answering
     anything other than "yes" -- or running without -Force with no terminal attached to ask --

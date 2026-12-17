@@ -16,15 +16,15 @@
 # missing file than later ones. So it also checks, with both, that the Bash and the PowerShell library
 # recognize that message and name the setting.
 #
-# Both libraries also have Compose say which value each variable in .env ends up with, to tell whether the
-# project name is complete, with syntax that the kit's Compose files don't use. So it checks, with both
-# versions, that they refuse a name with an empty variable or one set below it, and accept one with a value.
+# Both libraries also have Compose read a copy of .env, to tell whether the project name is written out in
+# full, with options and syntax that the kit doesn't use elsewhere. So it checks, with both versions, that they
+# accept a name in full, and refuse an empty one and one that uses a variable, whatever its value.
 #
 # Usage: assert-minimum-compose.sh <kit-dir>    in a checkout without a .env, so .env.example is read.
 
 set -euo pipefail
 
-unset PILOT_SUFFIX
+unset PILOT_SUFFIX KIT_PROJECT_NAME COMPOSE_PROJECT_NAME
 
 # The minimum in kit_require_compose (scripts/lib.sh) and Assert-KitComposeAvailable (scripts/lib.ps1).
 minimum=2.22.0
@@ -114,24 +114,27 @@ project_name() {
 }
 
 for shell in bash pwsh; do
-    echo "A project name with a variable, $shell"
+    echo "The project name, $shell"
     for config in "$scratch/config" "${DOCKER_CONFIG:-$HOME/.docker}"; do
         # shellcheck disable=SC2016  # Compose expands these
         {
-            write_env 'KIT_PROJECT_NAME=kit-name$PILOT_SUFFIX'
-            empty=$(PILOT_SUFFIX="" DOCKER_CONFIG="$config" project_name "$shell")
-            full=$(PILOT_SUFFIX=-second DOCKER_CONFIG="$config" project_name "$shell")
+            write_env 'PILOT_PRICE=$PILOT_SUFFIX\nKIT_PROJECT_NAME="kit-name-second" # not $PILOT_SUFFIX'
+            full=$(DOCKER_CONFIG="$config" project_name "$shell")
+            write_env 'KIT_PROJECT_NAME='
+            empty=$(DOCKER_CONFIG="$config" project_name "$shell")
             write_env 'KIT_PROJECT_NAME=kit-name${PILOT_SUFFIX:-}\nPILOT_SUFFIX=-second'
             below=$(DOCKER_CONFIG="$config" project_name "$shell")
-            write_env 'PILOT_SUFFIX=-second\nKIT_PROJECT_NAME=kit-name${PILOT_SUFFIX:-}'
+            write_env 'PILOT_SUFFIX=-second\nKIT_PROJECT_NAME=kit-name$PILOT_SUFFIX'
             above=$(DOCKER_CONFIG="$config" project_name "$shell")
+            named=$(KIT_PROJECT_NAME=kit-name-third DOCKER_CONFIG="$config" project_name "$shell")
         }
-        if ! grep -q 'which may belong to another copy of the kit' <<<"$empty" ||
-            ! grep -qx 'project: kit-name-second' <<<"$full" ||
-            ! grep -q 'which may belong to another copy of the kit' <<<"$below" ||
-            ! grep -qx 'project: kit-name-second' <<<"$above"; then
+        if ! grep -qx 'project: kit-name-second' <<<"$full" ||
+            ! grep -qx 'project: kit-name-third' <<<"$named" ||
+            ! grep -q "its name isn't written out in full" <<<"$empty" ||
+            ! grep -q "its name isn't written out in full" <<<"$below" ||
+            ! grep -q "its name isn't written out in full" <<<"$above"; then
             echo "FAIL: with Compose $(DOCKER_CONFIG="$config" docker compose version --short), it says:"
-            printf '%s\n' "$empty" "$full" "$below" "$above"
+            printf '%s\n' "$full" "$named" "$empty" "$below" "$above"
             failed=1
         fi
     done

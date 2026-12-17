@@ -226,12 +226,23 @@ confirmation; without either, it changes nothing and exits non-zero:
 ./reset.sh --force --start --accept-sql-server-eula   # the same on SQL Server, with no terminal
 ```
 
-Reset also changes nothing, even with `--force`, if `KIT_PROJECT_NAME` is empty, or if it (or
-`COMPOSE_PROJECT_NAME`) uses a variable that is empty, not set, or set below it in `.env`. With
-`KIT_PROJECT_NAME=edfi-pilot$SUFFIX`, or `edfi-pilot${SUFFIX:-}`, and no value in `SUFFIX`, Compose resolves
-`edfi-pilot`, which can be another copy of the kit on the same host. Compose reads `.env` from top to bottom,
-so a `SUFFIX` set on a later line has no value yet. Write the full name in `.env`, or set the variable once,
-above the name, and run reset again.
+Reset also changes nothing, even with `--force`, unless the project name is written out in full, as in
+`KIT_PROJECT_NAME=edfi-pilot-second`. It refuses a name that is empty or uses a variable, because what is
+left of it can be another copy of the kit on the same host: with `KIT_PROJECT_NAME=edfi-pilot$SUFFIX` and no
+value in `SUFFIX`, Compose resolves `edfi-pilot`. It refuses even if the variable has a value. Write the
+full name in `.env`, without a `$`, or name the project for one run:
+
+```bash
+KIT_PROJECT_NAME=edfi-pilot-second ./reset.sh
+```
+
+```powershell
+$env:KIT_PROJECT_NAME = 'edfi-pilot-second'; ./reset.ps1; Remove-Item Env:KIT_PROJECT_NAME
+```
+
+Use the name that the kit was started with. `docker compose ls -a` lists the projects on this host. If
+`.env` sets `COMPOSE_PROJECT_NAME`, Compose uses that one instead, so write it out in full too, or remove
+it.
 
 If the full name is already in `.env`, something in your shell replaces it: an empty `KIT_PROJECT_NAME` or
 `COMPOSE_PROJECT_NAME`, or `COMPOSE_DISABLE_ENV_FILE` or `COMPOSE_ENV_FILES`, which keep Compose from reading
